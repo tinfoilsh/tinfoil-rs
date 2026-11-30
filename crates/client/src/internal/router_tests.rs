@@ -52,8 +52,8 @@ fn the_constants_are_the_published_ones() {
 
 #[test]
 fn a_candidate_is_fetched_with_the_nonce_and_the_hosts_that_were_excluded() {
-    let nonce = [0xab; NONCE_SIZE];
-    let hex = "ab".repeat(NONCE_SIZE);
+    let nonce = crate::verifier::random_nonce().unwrap();
+    let hex = fetch::lower_hex(&nonce);
     let base = Url::parse(ROUTER_ENDPOINT).unwrap();
     assert_eq!(
         attestation_url(&base, &nonce, &[]).as_str(),
@@ -202,9 +202,9 @@ impl World {
 
     /// The enclave of `host`, as discovery asks for it. A host that the
     /// test did not describe cannot be verified; a host that is not a host
-    /// is refused. A document that it is given must be the nonce that it
-    /// answers (see [`Atc`]); then the host's next step, which must not
-    /// wait, is the verification's outcome.
+    /// is refused. A document that it is given must start with the nonce
+    /// that it answers (see [`Atc`]); then the host's next step, which must
+    /// not wait, is the verification's outcome.
     fn enclave_for(self: &Arc<Self>) -> impl Fn(&str) -> Result<Enclave<Record>, Error> + use<> {
         let world = Arc::clone(self);
         move |host: &str| {
@@ -217,7 +217,7 @@ impl World {
                 Arc::new(move |document: &[u8], nonce: &[u8; NONCE_SIZE]| {
                     world.given.lock().unwrap().push(host.clone());
                     let outcome = script.next_ready();
-                    if document != nonce.as_slice() {
+                    if !document.starts_with(nonce) {
                         return Err(Error::attestation("the document answers another nonce"));
                     }
                     outcome
@@ -498,17 +498,17 @@ async fn a_failed_fetch_ends_discovery_with_the_fallback() {
 async fn a_document_of_exactly_the_limit_is_verified() {
     unstuck(async {
         let world = World::new(vec![("big.example", vec![good("big")])]);
-        let fetcher = |_: [u8; NONCE_SIZE], _: Vec<String>| async {
-            Ok::<Candidate, BoxError>((
-                "big.example".to_owned(),
-                vec![0; fetch::MAX_DOCUMENT_BYTES],
-            ))
+        // The nonce, padded to the limit.
+        let fetcher = |nonce: [u8; NONCE_SIZE], _: Vec<String>| async move {
+            let mut document = nonce.to_vec();
+            document.resize(fetch::MAX_DOCUMENT_BYTES, 0);
+            Ok::<Candidate, BoxError>(("big.example".to_owned(), document))
         };
-        let _ = discover(fetcher, world.enclave_for(), Arc::new(Recording::default())).await;
-        assert_eq!(
-            world.given().first().map(String::as_str),
-            Some("big.example")
-        );
+        let transport = discover(fetcher, world.enclave_for(), Arc::new(Recording::default()))
+            .await
+            .unwrap();
+        assert_eq!(transport.enclave().host(), "big.example");
+        assert_eq!(transport.last_success().name, "big");
     })
     .await
 }
