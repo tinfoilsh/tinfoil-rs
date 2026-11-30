@@ -65,6 +65,40 @@ async fn the_router_is_discovered_verified_and_reached_over_a_pinned_connection(
     assert_eq!(refused.kind(), tinfoil::ErrorKind::Configuration);
 }
 
+/// Tinfoil's router endpoint serves the router attestation relay protocol
+/// itself, so the relay helper can fetch from it directly.
+#[tokio::test]
+#[ignore = "uses the network"]
+async fn the_router_endpoint_names_a_router_whose_document_answers_the_nonce() {
+    use tinfoil::verifier::{ConfigTrust, Pin, Policy, Verifier, random_nonce};
+    use tinfoil::{RouterAttestationFetcher, RouterAttestationRelay};
+
+    const ROUTER: &str = "tinfoilsh/confidential-model-router";
+    let relay = RouterAttestationRelay::new("https://atc.tinfoil.sh").unwrap();
+    let nonce = random_nonce().unwrap();
+    let (host, document) =
+        tokio::time::timeout(TIMEOUT, relay.fetch_router_attestation(nonce, Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(!host.is_empty() && !host.contains('/'), "{host}");
+    let verifier = Verifier::new(ConfigTrust::PublicRegistry, Policy::default()).unwrap();
+    let report = verifier
+        .verify_v3(&document, &nonce, &Pin::repo(ROUTER).with_project(ROUTER))
+        .unwrap();
+    assert!(report.verified_facts().is_some());
+
+    // Discovery through the helper chooses a router as the default does.
+    let client = RouterHttpClient::builder()
+        .fetch_router_attestation(relay)
+        .timeout(TIMEOUT)
+        .connect()
+        .await
+        .unwrap();
+    let report = client.last_verification_attempt().unwrap();
+    assert_eq!(report.metadata().host.as_deref(), Some(client.enclave()));
+}
+
 /// The tests of the OpenAI clients.
 #[cfg(feature = "openai")]
 mod openai {
