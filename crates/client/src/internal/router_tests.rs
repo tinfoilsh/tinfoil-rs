@@ -1,12 +1,14 @@
-//! Router discovery: the list parser, the list fetch against a local
-//! server, and the choice of a router on scripted evidence under Tokio's
+//! Router discovery: the router endpoint's address and response, and the
+//! choice of a router on scripted candidates and evidence under Tokio's
 //! paused time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use reqwest::header::HeaderValue;
 use reqwest::{Method, Request, Response, Url};
 use tokio::sync::Notify;
 
@@ -29,97 +31,11 @@ async fn unstuck<T>(test: impl Future<Output = T>) -> T {
         .expect("the test can make no progress")
 }
 
-// The parser.
-
-fn parsed(body: &str) -> Option<Vec<String>> {
-    parse_router_list(body.as_bytes())
-}
-
-#[test]
-fn a_list_is_one_json_array_of_strings_and_anything_else_is_no_list() {
-    for body in [
-        "",
-        "null x",
-        "{}",
-        r#"{"routers":["a.example"]}"#,
-        r#""a.example""#,
-        "42",
-        r#"["a.example""#,
-        r#"["a.example"] ["b.example"]"#,
-        r#"["a.example"],"#,
-        "not json",
-        // One entry of another type refuses the whole list.
-        r#"["a.example", 1]"#,
-        r#"["a.example", true]"#,
-        r#"["a.example", ["b.example"]]"#,
-        r#"["a.example", {"host":"b.example"}]"#,
-        r#"[1, "a.example"]"#,
-    ] {
-        assert_eq!(parsed(body), None, "{body:?}");
-    }
-    assert_eq!(parse_router_list(b"[\"a\xff.example\"]"), None);
-}
-
-#[test]
-fn hosts_are_kept_in_order_as_written_and_repeated_entries_stay() {
-    assert_eq!(parsed("[]"), Some(vec![]));
-    assert_eq!(parsed(" [ ] \n"), Some(vec![]));
-    assert_eq!(
-        parsed(r#"["c.example","a.example","b.example"]"#).unwrap(),
-        ["c.example", "a.example", "b.example"]
-    );
-    assert_eq!(
-        parsed(r#"["a.example","b.example","a.example"]"#).unwrap(),
-        ["a.example", "b.example", "a.example"]
-    );
-    assert_eq!(
-        parsed(
-            r#"["Router.Example.COM","a.example:8443","[::1]:443","127.0.0.1","bücher.example","xn--bcher-kva.example"]"#
-        )
-        .unwrap(),
-        [
-            "Router.Example.COM",
-            "a.example:8443",
-            "[::1]:443",
-            "127.0.0.1",
-            "b\u{fc}cher.example",
-            "xn--bcher-kva.example"
-        ]
-    );
-}
-
-#[test]
-fn an_entry_that_is_not_a_host_is_left_out_and_the_others_stay() {
-    for entry in [
-        r#""""#,
-        "null",
-        r#"" a.example""#,
-        r#""a.example ""#,
-        r#""a.example\n""#,
-        r#""https://a.example""#,
-        r#""a.example/path""#,
-        r#""a.example?x=1""#,
-        r#""a.example#f""#,
-        r#""user@a.example""#,
-        r#""user:pass@a.example""#,
-        r#""a.example:notaport""#,
-        r#""a.example:99999""#,
-        r#""127.1""#,
-        r#""a b.example""#,
-        r#""a.example,b.example""#,
-    ] {
-        let body = format!(r#"["first.example",{entry},"last.example"]"#);
-        assert_eq!(
-            parsed(&body).unwrap(),
-            ["first.example", "last.example"],
-            "{entry}"
-        );
-    }
-}
-
 #[test]
 fn the_constants_are_the_published_ones() {
-    assert_eq!(ROUTER_LIST_URL, "https://atc.tinfoil.sh/routers");
+    assert_eq!(ROUTER_ENDPOINT, "https://atc.tinfoil.sh/");
+    assert_eq!(ROUTER_ATTESTATION_PATH, "router-attestation");
+    assert_eq!(ROUTER_HOST_HEADER, "Tinfoil-Router-Host");
     assert_eq!(FALLBACK_ROUTER, "inference.tinfoil.sh");
     assert_eq!(ROUTER_NAME, "tinfoilsh/confidential-model-router");
     assert_eq!(
@@ -127,130 +43,91 @@ fn the_constants_are_the_published_ones() {
         Pin::repo(ROUTER_NAME).with_project(ROUTER_NAME)
     );
     assert_eq!(DISCOVERY_BUDGET, Duration::from_secs(30));
-    assert_eq!(LIST_FETCH_TIMEOUT, Duration::from_secs(30));
-    assert_eq!(MAX_ROUTER_LIST_BYTES, 32 * 1024 * 1024);
+    assert_eq!(fetch::FETCH_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(fetch::MAX_DOCUMENT_BYTES, 32 * 1024 * 1024);
     assert!(authority_url(FALLBACK_ROUTER).is_ok());
-    assert!(Url::parse(ROUTER_LIST_URL).is_ok());
 }
 
-// The list fetch, against a local server.
+// The router endpoint's address and response.
 
-mod fetching {
-    use super::*;
-    use crate::internal::transport::tls::testing::made::{KEY_A, LEAF_A};
-    use crate::internal::transport::tls::testing::{
-        Handler, Protocols, Seen, Server, full, roots, serve,
-    };
+#[test]
+fn a_candidate_is_fetched_with_the_nonce_and_the_hosts_that_were_excluded() {
+    let nonce = [0xab; NONCE_SIZE];
+    let hex = "ab".repeat(NONCE_SIZE);
+    let base = Url::parse(ROUTER_ENDPOINT).unwrap();
+    assert_eq!(
+        attestation_url(&base, &nonce, &[]).as_str(),
+        format!("https://atc.tinfoil.sh/router-attestation?nonce={hex}")
+    );
+    let excluded = ["a.example".to_owned(), "b.example:8443".to_owned()];
+    assert_eq!(
+        attestation_url(&base, &nonce, &excluded).as_str(),
+        format!(
+            "https://atc.tinfoil.sh/router-attestation?nonce={hex}&exclude=a.example,b.example%3A8443"
+        )
+    );
+    // Each host is encoded as a query value, so that none can add a
+    // parameter or split into two hosts.
+    let odd = ["[::1]:8443".to_owned(), "a&b=c,d e".to_owned()];
+    assert_eq!(
+        attestation_url(&base, &nonce, &odd).query(),
+        Some(format!("nonce={hex}&exclude=%5B%3A%3A1%5D%3A8443,a%26b%3Dc%2Cd+e").as_str())
+    );
+    // The path joins under the base URL's path, which ends in `/`.
+    let mounted = Url::parse("https://app.example/tinfoil/").unwrap();
+    assert_eq!(
+        attestation_url(&mounted, &nonce, &[]).as_str(),
+        format!("https://app.example/tinfoil/router-attestation?nonce={hex}")
+    );
+}
 
-    /// Bounds a wait on the local server, so that a hang fails the test.
-    const PATIENCE: Duration = Duration::from_secs(20);
-
-    /// A client that trusts the local server and uses no proxy.
-    fn client() -> Client {
-        fetch::tls_builder_with(roots())
-            .unwrap()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap()
+fn headers(values: &[&[u8]]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for value in values {
+        headers.append(ROUTER_HOST_HEADER, HeaderValue::from_bytes(value).unwrap());
     }
+    headers
+}
 
-    async fn server(handler: Handler) -> Arc<Server> {
-        serve(&LEAF_A, &KEY_A, Protocols::Both, handler).await
-    }
-
-    fn answering(status: u16, body: &'static str) -> Handler {
-        Arc::new(move |_: Seen| {
-            Box::pin(async move {
-                hyper::Response::builder()
-                    .status(status)
-                    .body(full(body))
-                    .unwrap()
-            })
-        })
-    }
-
-    async fn list(server: &Server, limit: usize, timeout: Duration) -> Vec<String> {
-        let url = Url::parse(&format!("https://127.0.0.1:{}/routers", server.port)).unwrap();
-        tokio::time::timeout(PATIENCE, list_through(&client(), url, limit, timeout))
-            .await
-            .expect("the fetch neither succeeded nor failed in time")
-    }
-
-    const LIST: &str = r#"["a.example","not a host","b.example:8443"]"#;
-
-    #[tokio::test]
-    async fn a_list_is_fetched_with_a_get_that_carries_no_credential() {
-        let server = server(answering(200, LIST)).await;
-        let hosts = list(&server, 1024, PATIENCE).await;
-        assert_eq!(hosts, ["a.example", "b.example:8443"]);
-        let seen = server.seen();
-        assert_eq!(seen.len(), 1);
+#[test]
+fn the_router_is_the_one_host_that_the_response_header_names() {
+    for host in [
+        "router.example",
+        "Router.Example:8443",
+        "[::1]:443",
+        "127.0.0.1",
+        "xn--bcher-kva.example",
+    ] {
         assert_eq!(
-            (seen[0].method.as_str(), seen[0].target.as_str()),
-            ("GET", "/routers")
+            router_host(&headers(&[host.as_bytes()])).unwrap(),
+            host,
+            "{host}"
         );
-        for name in ["authorization", "cookie"] {
-            assert!(!seen[0].headers.contains_key(name), "{name}");
-        }
-        assert!(seen[0].body.is_empty());
     }
-
-    #[tokio::test]
-    async fn any_2xx_is_a_list_and_every_other_status_is_an_empty_list() {
-        for status in [200, 203, 299] {
-            let server = server(answering(status, LIST)).await;
-            assert_eq!(list(&server, 1024, PATIENCE).await.len(), 2, "{status}");
-        }
-        for status in [301, 302, 400, 404, 500, 503] {
-            let server = server(answering(status, LIST)).await;
-            assert!(list(&server, 1024, PATIENCE).await.is_empty(), "{status}");
-        }
+    let mut refused: Vec<HeaderMap> = vec![
+        HeaderMap::new(),
+        headers(&[b"a.example", b"b.example"]),
+        headers(&[b"a.example\xff"]),
+    ];
+    for value in [
+        "",
+        " a.example",
+        "https://a.example",
+        "a.example/path",
+        "a.example?x=1",
+        "a.example#f",
+        "user@a.example",
+        "a.example:notaport",
+        "a.example:99999",
+        "127.1",
+        "a b.example",
+        "a.example,b.example",
+    ] {
+        refused.push(headers(&[value.as_bytes()]));
     }
-
-    #[tokio::test]
-    async fn a_body_over_the_limit_or_one_that_is_no_list_is_an_empty_list() {
-        let server = server(answering(200, LIST)).await;
-        assert_eq!(list(&server, LIST.len(), PATIENCE).await.len(), 2);
-        assert!(list(&server, LIST.len() - 1, PATIENCE).await.is_empty());
-
-        let server = self::server(answering(200, r#"["a.example", 7]"#)).await;
-        assert!(list(&server, 1024, PATIENCE).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_list_that_does_not_arrive_in_time_is_an_empty_list() {
-        let gate = Arc::new(Notify::new());
-        let hold = Arc::clone(&gate);
-        let server = server(Arc::new(move |_: Seen| {
-            let hold = Arc::clone(&hold);
-            Box::pin(async move {
-                hold.notified().await;
-                hyper::Response::new(full(LIST))
-            })
-        }))
-        .await;
-        let started = std::time::Instant::now();
-        assert!(
-            list(&server, 1024, Duration::from_millis(300))
-                .await
-                .is_empty()
-        );
-        assert!(started.elapsed() < Duration::from_secs(10));
-        gate.notify_one();
-    }
-
-    #[tokio::test]
-    async fn a_server_that_cannot_be_reached_is_an_empty_list() {
-        // A port that nothing listens on.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let url = Url::parse(&format!("https://127.0.0.1:{port}/routers")).unwrap();
-        let hosts = tokio::time::timeout(PATIENCE, list_through(&client(), url, 1024, PATIENCE))
-            .await
-            .expect("in time");
-        assert!(hosts.is_empty());
+    for headers in refused {
+        let error = router_host(&headers).expect_err("no router");
+        assert_eq!(error.kind(), ErrorKind::Network, "{headers:?}");
     }
 }
 
@@ -290,12 +167,15 @@ impl RoundTrip for Bound {
     }
 }
 
-/// The routers of a test: what each host's verifications yield, and which
-/// hosts were asked for an enclave, in order.
+/// The routers of a test: what each host's verifications yield, whether
+/// of a document that discovery was given or of one that the enclave
+/// fetched, and which hosts were asked for an enclave, in order.
 #[derive(Default)]
 struct World {
     scripts: Mutex<HashMap<String, Arc<Script>>>,
     asked: Mutex<Vec<String>>,
+    /// The hosts whose given document was verified, in order.
+    given: Mutex<Vec<String>>,
 }
 
 impl World {
@@ -311,27 +191,42 @@ impl World {
         Arc::new(world)
     }
 
+    fn script(&self, host: &str) -> Arc<Script> {
+        self.scripts
+            .lock()
+            .unwrap()
+            .entry(host.to_owned())
+            .or_insert_with(|| Script::new([]))
+            .clone()
+    }
+
     /// The enclave of `host`, as discovery asks for it. A host that the
     /// test did not describe cannot be verified; a host that is not a host
-    /// is refused.
+    /// is refused. A document that it is given must be the nonce that it
+    /// answers (see [`Atc`]); then the host's next step, which must not
+    /// wait, is the verification's outcome.
     fn enclave_for(self: &Arc<Self>) -> impl Fn(&str) -> Result<Enclave<Record>, Error> + use<> {
         let world = Arc::clone(self);
         move |host: &str| {
             world.asked.lock().unwrap().push(host.to_owned());
             authority_url(host)?;
-            let script = world
-                .scripts
-                .lock()
-                .unwrap()
-                .entry(host.to_owned())
-                .or_insert_with(|| Script::new([]))
-                .clone();
-            Ok(Enclave::from_source(
-                host,
-                script.source(),
-                None,
-                tokio_clock(),
-            ))
+            let script = world.script(host);
+            let given = {
+                let (world, script, host) =
+                    (Arc::clone(&world), Arc::clone(&script), host.to_owned());
+                Arc::new(move |document: &[u8], nonce: &[u8; NONCE_SIZE]| {
+                    world.given.lock().unwrap().push(host.clone());
+                    let outcome = script.next_ready();
+                    if document != nonce.as_slice() {
+                        return Err(Error::attestation("the document answers another nonce"));
+                    }
+                    outcome
+                })
+            };
+            Ok(
+                Enclave::from_source(host, script.source(), None, tokio_clock())
+                    .verifying_documents(given),
+            )
         }
     }
 
@@ -339,7 +234,12 @@ impl World {
         self.asked.lock().unwrap().clone()
     }
 
-    /// How many verifications of `host` have started.
+    fn given(&self) -> Vec<String> {
+        self.given.lock().unwrap().clone()
+    }
+
+    /// How many verifications of `host` have started, of documents that
+    /// it was given and of ones that it fetched.
     fn attempts(&self, host: &str) -> usize {
         self.scripts
             .lock()
@@ -361,64 +261,143 @@ fn bad(kind: ErrorKind, message: &'static str) -> Step {
     }))
 }
 
-fn hosts(list: &[&str]) -> std::future::Ready<Vec<String>> {
-    std::future::ready(list.iter().map(|host| (*host).to_owned()).collect())
+/// One answer of the router endpoint of a test.
+enum Answer {
+    /// This router, with a document that is the nonce of the request, which
+    /// the router's enclave takes as a document for that nonce.
+    Router(&'static str),
+    /// This router, with a document for another nonce.
+    Stale(&'static str),
+    /// This router, with a document one byte over the limit.
+    Oversized(&'static str),
+    /// A failure, such as an error status.
+    Fails,
+    /// This answer after this much of Tokio's time.
+    After(Duration, Box<Answer>),
+    /// No answer.
+    Never,
 }
 
-async fn discovered(
-    world: &Arc<World>,
-    list: impl Future<Output = Vec<String>>,
-) -> Result<Transport<Record>, Error> {
-    discover(list, world.enclave_for(), Arc::new(Recording::default())).await
+/// The router endpoint of a test: it plays its answers in order, then
+/// fails as Tinfoil's does when no router is left, and records each
+/// request's nonce and excluded hosts.
+#[derive(Default)]
+struct Atc {
+    answers: Mutex<VecDeque<Answer>>,
+    requests: Mutex<Vec<([u8; NONCE_SIZE], Vec<String>)>>,
+}
+
+impl Atc {
+    fn new(answers: impl IntoIterator<Item = Answer>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.into_iter().collect()),
+            requests: Mutex::default(),
+        })
+    }
+
+    fn fetcher(
+        self: &Arc<Self>,
+    ) -> impl Fn([u8; NONCE_SIZE], Vec<String>) -> BoxFuture<Result<Candidate, BoxError>> + use<>
+    {
+        let atc = Arc::clone(self);
+        move |nonce, exclude| {
+            atc.requests.lock().unwrap().push((nonce, exclude));
+            let answer = atc.answers.lock().unwrap().pop_front();
+            Box::pin(Self::answer(answer, nonce))
+        }
+    }
+
+    async fn answer(
+        answer: Option<Answer>,
+        nonce: [u8; NONCE_SIZE],
+    ) -> Result<Candidate, BoxError> {
+        let mut answer = answer.unwrap_or(Answer::Fails);
+        loop {
+            return match answer {
+                Answer::Router(host) => Ok((host.to_owned(), nonce.to_vec())),
+                Answer::Stale(host) => Ok((host.to_owned(), vec![0; NONCE_SIZE])),
+                Answer::Oversized(host) => {
+                    Ok((host.to_owned(), vec![0; fetch::MAX_DOCUMENT_BYTES + 1]))
+                }
+                Answer::Fails => Err("503 Service Unavailable".into()),
+                Answer::After(delay, then) => {
+                    tokio::time::sleep(delay).await;
+                    answer = *then;
+                    continue;
+                }
+                Answer::Never => std::future::pending().await,
+            };
+        }
+    }
+
+    /// The excluded hosts of each request.
+    fn excluded(&self) -> Vec<Vec<String>> {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .map(|(_, exclude)| exclude.clone())
+            .collect()
+    }
+
+    fn nonces(&self) -> Vec<[u8; NONCE_SIZE]> {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().map(|(nonce, _)| *nonce).collect()
+    }
+}
+
+/// A router endpoint that offers `hosts` in order.
+fn offering(hosts: &[&'static str]) -> Arc<Atc> {
+    Atc::new(hosts.iter().map(|host| Answer::Router(host)))
+}
+
+async fn discovered(world: &Arc<World>, atc: &Arc<Atc>) -> Result<Transport<Record>, Error> {
+    discover(
+        atc.fetcher(),
+        world.enclave_for(),
+        Arc::new(Recording::default()),
+    )
+    .await
+}
+
+fn strings(hosts: &[&str]) -> Vec<String> {
+    hosts.iter().map(|host| (*host).to_owned()).collect()
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_first_router_of_the_list_that_verifies_is_chosen_and_no_other_is_tried() {
+async fn the_first_candidate_that_verifies_is_chosen_with_its_given_document() {
     unstuck(async {
         let world = World::new(vec![
             ("a.example", vec![good("a")]),
             ("b.example", vec![good("b")]),
         ]);
-        let transport = discovered(&world, hosts(&["a.example", "b.example"]))
-            .await
-            .unwrap();
+        let atc = offering(&["a.example", "b.example"]);
+        let transport = discovered(&world, &atc).await.unwrap();
         assert_eq!(transport.enclave().host(), "a.example");
         assert_eq!(transport.last_success().name, "a");
         assert_eq!(world.asked(), ["a.example"]);
-        // The verification of the probe is the client's: no second one.
+        // One request, with no exclusion, whose document was verified.
+        assert_eq!(atc.excluded(), [Vec::<String>::new()]);
+        assert_eq!(world.given(), ["a.example"]);
+        // The verification of the candidate is the client's: no second one.
         assert_eq!(world.attempts("a.example"), 1);
         transport.ensure_verified().await.unwrap();
         assert_eq!(world.attempts("a.example"), 1);
+        // A verification after it fetches the router's document instead.
+        assert!(transport.reverify().await.is_err());
+        assert_eq!(world.attempts("a.example"), 3);
+        assert_eq!(world.given(), ["a.example"]);
+        assert_eq!(atc.nonces().len(), 1);
     })
     .await
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_list_is_tried_in_its_own_order() {
+async fn a_rejected_candidate_is_excluded_from_the_next_request_and_not_tried_again() {
     unstuck(async {
         let world = World::new(vec![
-            ("a.example", vec![good("a")]),
-            ("z.example", vec![good("z")]),
-        ]);
-        let transport = discovered(&world, hosts(&["z.example", "a.example"]))
-            .await
-            .unwrap();
-        assert_eq!(transport.enclave().host(), "z.example");
-    })
-    .await
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_router_that_fails_for_any_reason_is_skipped_without_a_retry() {
-    unstuck(async {
-        let world = World::new(vec![
-            ("down.example", vec![bad(ErrorKind::Network, "refused")]),
+            ("a.example", vec![bad(ErrorKind::Attestation, "rejected")]),
             (
-                "forged.example",
-                vec![bad(ErrorKind::Attestation, "rejected")],
-            ),
-            (
-                "odd.example",
+                "b.example:8443",
                 vec![bad(ErrorKind::Configuration, "unusable")],
             ),
             // A document that endorses no key for the mode.
@@ -431,26 +410,30 @@ async fn a_router_that_fails_for_any_reason_is_skipped_without_a_retry() {
             ),
             ("good.example", vec![good("good")]),
         ]);
-        let started = tokio::time::Instant::now();
-        let transport = discovered(
-            &world,
-            hosts(&[
-                "down.example",
-                "forged.example",
-                "odd.example",
-                "keyless.example",
-                "good.example",
-            ]),
-        )
-        .await
-        .unwrap();
-        assert_eq!(transport.enclave().host(), "good.example");
-        for host in [
-            "down.example",
-            "forged.example",
-            "odd.example",
+        let atc = offering(&[
+            "a.example",
+            "b.example:8443",
             "keyless.example",
-        ] {
+            "good.example",
+        ]);
+        let started = tokio::time::Instant::now();
+        let transport = discovered(&world, &atc).await.unwrap();
+        assert_eq!(transport.enclave().host(), "good.example");
+        assert_eq!(
+            atc.excluded(),
+            [
+                strings(&[]),
+                strings(&["a.example"]),
+                strings(&["a.example", "b.example:8443"]),
+                strings(&["a.example", "b.example:8443", "keyless.example"]),
+            ]
+        );
+        // A fresh nonce for each candidate.
+        let nonces = atc.nonces();
+        for (i, nonce) in nonces.iter().enumerate() {
+            assert!(!nonces[..i].contains(nonce), "nonce {i} repeats");
+        }
+        for host in ["a.example", "b.example:8443", "keyless.example"] {
             assert_eq!(world.attempts(host), 1, "{host}");
         }
         // No pause for a retry was taken on the way.
@@ -460,71 +443,92 @@ async fn a_router_that_fails_for_any_reason_is_skipped_without_a_retry() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_host_that_is_refused_is_skipped_and_a_repeated_host_is_tried_again() {
+async fn a_document_for_another_nonce_rejects_the_candidate() {
     unstuck(async {
         let world = World::new(vec![
-            (
-                "flaky.example",
-                vec![bad(ErrorKind::Network, "reset"), good("second try")],
-            ),
-            ("never.example", vec![good("never")]),
+            ("stale.example", vec![good("would pass")]),
+            ("b.example", vec![good("b")]),
         ]);
-        let transport = discovered(
-            &world,
-            hosts(&[
-                "https://not-a-host.example/",
-                "flaky.example",
-                "flaky.example",
-                "never.example",
-            ]),
-        )
-        .await
-        .unwrap();
-        assert_eq!(transport.last_success().name, "second try");
+        let atc = Atc::new([Answer::Stale("stale.example"), Answer::Router("b.example")]);
+        let transport = discovered(&world, &atc).await.unwrap();
+        assert_eq!(transport.last_success().name, "b");
+        assert_eq!(atc.excluded(), [strings(&[]), strings(&["stale.example"])]);
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_fetch_ends_discovery_with_the_fallback() {
+    // What a fetch returns that makes it fail, after one router was
+    // rejected; each ends discovery without verifying the candidate.
+    let failures: Vec<(&str, Answer)> = vec![
+        ("an error", Answer::Fails),
+        (
+            "a host that is no host",
+            Answer::Router("https://b.example/"),
+        ),
+        ("an empty host", Answer::Router("")),
+        ("the excluded host", Answer::Router("a.example")),
+        ("the excluded host in capitals", Answer::Router("A.EXAMPLE")),
+        ("an oversized document", Answer::Oversized("b.example")),
+    ];
+    for (case, failure) in failures {
+        unstuck(async {
+            let world = World::new(vec![
+                ("a.example", vec![bad(ErrorKind::Attestation, "rejected")]),
+                ("b.example", vec![good("b")]),
+                (FALLBACK_ROUTER, vec![good("fallback")]),
+            ]);
+            let atc = Atc::new([
+                Answer::Router("a.example"),
+                failure,
+                Answer::Router("b.example"),
+            ]);
+            let transport = discovered(&world, &atc).await.unwrap();
+            assert_eq!(transport.enclave().host(), FALLBACK_ROUTER, "{case}");
+            assert_eq!(atc.excluded().len(), 2, "{case}");
+            assert_eq!(world.given(), ["a.example"], "{case}");
+            assert_eq!(world.asked(), ["a.example", FALLBACK_ROUTER], "{case}");
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_document_of_exactly_the_limit_is_verified() {
+    unstuck(async {
+        let world = World::new(vec![("big.example", vec![good("big")])]);
+        let fetcher = |_: [u8; NONCE_SIZE], _: Vec<String>| async {
+            Ok::<Candidate, BoxError>((
+                "big.example".to_owned(),
+                vec![0; fetch::MAX_DOCUMENT_BYTES],
+            ))
+        };
+        let _ = discover(fetcher, world.enclave_for(), Arc::new(Recording::default())).await;
         assert_eq!(
-            world.asked(),
-            [
-                "https://not-a-host.example/",
-                "flaky.example",
-                "flaky.example"
-            ]
+            world.given().first().map(String::as_str),
+            Some("big.example")
         );
     })
     .await
 }
 
 #[tokio::test(start_paused = true)]
-async fn with_no_router_from_the_list_the_fallback_is_verified_with_its_retry() {
+async fn the_fallback_is_verified_with_its_retry_and_its_failure_is_the_error() {
     unstuck(async {
-        // An empty list.
-        let world = World::new(vec![(FALLBACK_ROUTER, vec![good("fallback")])]);
-        let transport = discovered(&world, hosts(&[])).await.unwrap();
-        assert_eq!(transport.enclave().host(), FALLBACK_ROUTER);
-        assert_eq!(world.asked(), [FALLBACK_ROUTER]);
-
-        // A list of which nothing verifies; the fallback needs its retry.
-        let world = World::new(vec![
-            ("a.example", vec![bad(ErrorKind::Network, "a down")]),
-            (
-                FALLBACK_ROUTER,
-                vec![bad(ErrorKind::Network, "blip"), good("fallback")],
-            ),
-        ]);
+        // No router at all; the fallback needs its retry.
+        let world = World::new(vec![(
+            FALLBACK_ROUTER,
+            vec![bad(ErrorKind::Network, "blip"), good("fallback")],
+        )]);
+        let atc = offering(&[]);
         let started = tokio::time::Instant::now();
-        let transport = discovered(&world, hosts(&["a.example", "b.example"]))
-            .await
-            .unwrap();
+        let transport = discovered(&world, &atc).await.unwrap();
         assert_eq!(transport.last_success().name, "fallback");
-        assert_eq!(world.asked(), ["a.example", "b.example", FALLBACK_ROUTER]);
+        assert_eq!(world.asked(), [FALLBACK_ROUTER]);
         assert_eq!(world.attempts(FALLBACK_ROUTER), 2);
         assert_eq!(started.elapsed(), Duration::from_secs(1));
-    })
-    .await
-}
 
-#[tokio::test(start_paused = true)]
-async fn a_fallback_that_fails_is_the_error_and_the_routers_failures_are_not() {
-    unstuck(async {
         let world = World::new(vec![
             ("a.example", vec![bad(ErrorKind::Network, "a down")]),
             (
@@ -535,7 +539,7 @@ async fn a_fallback_that_fails_is_the_error_and_the_routers_failures_are_not() {
                 ],
             ),
         ]);
-        let error = discovered(&world, hosts(&["a.example"]))
+        let error = discovered(&world, &offering(&["a.example"]))
             .await
             .expect_err("nothing verifies");
         assert_eq!(error.to_string(), "attestation error: fallback rejected");
@@ -547,93 +551,113 @@ async fn a_fallback_that_fails_is_the_error_and_the_routers_failures_are_not() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_list_and_the_probes_share_thirty_seconds_and_the_fallback_is_outside_them() {
+async fn the_fetches_share_thirty_seconds_and_the_fallback_is_outside_them() {
     unstuck(async {
-        let slow = |name, seconds| {
-            Step::After(
-                Duration::from_secs(seconds),
-                Ok(record(name, &tokio_clock(), HOUR)),
-            )
-        };
-        // The list takes 10 seconds, the first probe fails after 15 more,
-        // and the second would need 10: it is dropped after 5.
+        let slow = |seconds, answer| Answer::After(Duration::from_secs(seconds), Box::new(answer));
         let world = World::new(vec![
+            ("a.example", vec![bad(ErrorKind::Attestation, "rejected")]),
+            ("b.example", vec![good("b")]),
             (
-                "a.example",
+                FALLBACK_ROUTER,
                 vec![Step::After(
-                    Duration::from_secs(15),
-                    Err(Error::network("slow failure")),
+                    Duration::from_secs(20),
+                    Ok(record("fallback", &tokio_clock(), HOUR)),
                 )],
             ),
-            ("b.example", vec![slow("b", 10)]),
-            ("c.example", vec![good("c")]),
-            (FALLBACK_ROUTER, vec![slow("fallback", 20)]),
         ]);
-        let list = async {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            ["a.example", "b.example", "c.example"]
-                .map(str::to_owned)
-                .to_vec()
-        };
+        // The first fetch takes 20 seconds, and the second would need 15:
+        // it is dropped after 10.
+        let atc = Atc::new([
+            slow(20, Answer::Router("a.example")),
+            slow(15, Answer::Router("b.example")),
+        ]);
         let started = tokio::time::Instant::now();
-        let transport = discovered(&world, list).await.unwrap();
+        let transport = discovered(&world, &atc).await.unwrap();
         assert_eq!(transport.last_success().name, "fallback");
-        // No router is tried once the budget is spent.
-        assert_eq!(world.asked(), ["a.example", "b.example", FALLBACK_ROUTER]);
+        assert_eq!(world.asked(), ["a.example", FALLBACK_ROUTER]);
         assert_eq!(started.elapsed(), Duration::from_secs(30 + 20));
     })
     .await
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_router_that_would_answer_at_once_is_not_tried_after_the_budget() {
+async fn a_fetch_that_never_answers_is_dropped_at_the_bound() {
     unstuck(async {
-        // The first probe fails at the very instant that the budget ends.
-        let world = World::new(vec![
-            (
-                "a.example",
-                vec![Step::After(
-                    DISCOVERY_BUDGET,
-                    Err(Error::network("slow failure")),
-                )],
-            ),
-            ("b.example", vec![good("b")]),
-            (FALLBACK_ROUTER, vec![good("fallback")]),
-        ]);
-        let transport = discovered(&world, hosts(&["a.example", "b.example"]))
-            .await
-            .unwrap();
+        let world = World::new(vec![(FALLBACK_ROUTER, vec![good("fallback")])]);
+        let atc = Atc::new([Answer::Never]);
+        let started = tokio::time::Instant::now();
+        let transport = discovered(&world, &atc).await.unwrap();
         assert_eq!(transport.last_success().name, "fallback");
-        assert_eq!(world.asked(), ["a.example", FALLBACK_ROUTER]);
+        assert_eq!(started.elapsed(), fetch::FETCH_TIMEOUT);
+        assert_eq!(atc.nonces().len(), 1);
     })
     .await
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_list_that_takes_the_whole_budget_leaves_only_the_fallback() {
+async fn no_candidate_is_fetched_after_the_budget() {
     unstuck(async {
+        // The first candidate arrives at the very instant that the budget
+        // ends, and is rejected: no other is fetched.
         let world = World::new(vec![
-            ("a.example", vec![good("a")]),
+            ("a.example", vec![bad(ErrorKind::Attestation, "rejected")]),
+            ("b.example", vec![good("b")]),
             (FALLBACK_ROUTER, vec![good("fallback")]),
         ]);
-        // A list that never arrives.
-        let started = tokio::time::Instant::now();
-        let transport = discovered(&world, std::future::pending()).await.unwrap();
+        let atc = Atc::new([
+            Answer::After(DISCOVERY_BUDGET, Box::new(Answer::Router("a.example"))),
+            Answer::Router("b.example"),
+        ]);
+        let transport = discovered(&world, &atc).await.unwrap();
         assert_eq!(transport.last_success().name, "fallback");
-        assert_eq!(started.elapsed(), DISCOVERY_BUDGET);
-        assert_eq!(world.asked(), [FALLBACK_ROUTER]);
+        assert_eq!(atc.nonces().len(), 1);
 
-        // A list that arrives at the very end of the budget.
-        let world = World::new(vec![
-            ("a.example", vec![good("a")]),
-            (FALLBACK_ROUTER, vec![good("fallback")]),
-        ]);
-        let list = async {
-            tokio::time::sleep(DISCOVERY_BUDGET - Duration::from_millis(1)).await;
-            vec!["a.example".to_owned()]
-        };
-        let transport = discovered(&world, list).await.unwrap();
+        // One that arrives just before it is verified.
+        let world = World::new(vec![("a.example", vec![good("a")])]);
+        let atc = Atc::new([Answer::After(
+            DISCOVERY_BUDGET - Duration::from_millis(1),
+            Box::new(Answer::Router("a.example")),
+        )]);
+        let transport = discovered(&world, &atc).await.unwrap();
         assert_eq!(transport.last_success().name, "a");
+    })
+    .await
+}
+
+/// A fetch's future that marks when it is dropped.
+struct Marks(Arc<AtomicBool>);
+
+impl Drop for Marks {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_discovery_drops_the_fetch_and_does_not_fall_back() {
+    unstuck(async {
+        let world = World::new(vec![(FALLBACK_ROUTER, vec![good("fallback")])]);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let fetcher = {
+            let dropped = Arc::clone(&dropped);
+            move |_: [u8; NONCE_SIZE], _: Vec<String>| {
+                let marks = Marks(Arc::clone(&dropped));
+                async move {
+                    let _marks = marks;
+                    std::future::pending::<Result<Candidate, BoxError>>().await
+                }
+            }
+        };
+        {
+            let discovery = discover(fetcher, world.enclave_for(), Arc::new(Recording::default()));
+            tokio::pin!(discovery);
+            let waited = tokio::time::timeout(Duration::from_secs(1), &mut discovery).await;
+            assert!(waited.is_err());
+            assert!(!dropped.load(Ordering::SeqCst));
+        }
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(world.asked().is_empty());
+        assert_eq!(world.attempts(FALLBACK_ROUTER), 0);
     })
     .await
 }
@@ -642,20 +666,24 @@ async fn a_list_that_takes_the_whole_budget_leaves_only_the_fallback() {
 async fn dropping_discovery_keeps_nothing_and_the_next_one_starts_over() {
     unstuck(async {
         let gate = Arc::new(Notify::new());
-        let world = World::new(vec![(
-            "a.example",
-            vec![
-                Step::Gated(Arc::clone(&gate), Ok(record("a", &tokio_clock(), HOUR))),
-                good("again"),
-            ],
-        )]);
+        let world = World::new(vec![
+            (
+                FALLBACK_ROUTER,
+                vec![Step::Gated(
+                    Arc::clone(&gate),
+                    Ok(record("held", &tokio_clock(), HOUR)),
+                )],
+            ),
+            ("a.example", vec![good("again")]),
+        ]);
         {
-            let discovery = discovered(&world, hosts(&["a.example"]));
+            let atc = offering(&[]);
+            let discovery = discovered(&world, &atc);
             tokio::pin!(discovery);
             let waited = tokio::time::timeout(Duration::from_secs(1), &mut discovery).await;
             assert!(waited.is_err());
         }
-        let transport = discovered(&world, hosts(&["a.example"])).await.unwrap();
+        let transport = discovered(&world, &offering(&["a.example"])).await.unwrap();
         assert_eq!(transport.last_success().name, "again");
     })
     .await
@@ -680,7 +708,7 @@ async fn the_client_is_bound_to_the_router_that_discovery_chose() {
             ("b.example:8443", vec![good("b")]),
         ]);
         let client = connect(
-            hosts(&["a.example", "b.example:8443"]),
+            offering(&["a.example", "b.example:8443"]).fetcher(),
             world.enclave_for(),
             Arc::new(Recording::default()),
             settings(None),
@@ -703,7 +731,7 @@ async fn through_a_proxy_the_requests_name_the_router_that_was_chosen() {
         let world = World::new(vec![("b.example", vec![good("b")])]);
         let proxy = Url::parse("https://proxy.example.com/").unwrap();
         let client = connect(
-            hosts(&["b.example"]),
+            offering(&["b.example"]).fetcher(),
             world.enclave_for(),
             Arc::new(Recording::default()),
             Settings {
@@ -731,7 +759,7 @@ async fn the_cache_secret_is_resolved_once_after_discovery_and_reaches_the_reque
         let log = Arc::clone(&resolved);
         let chosen = Arc::clone(&world);
         let client = connect(
-            hosts(&["a.example"]),
+            offering(&["a.example"]).fetcher(),
             world.enclave_for(),
             Arc::new(mode),
             settings(None),
@@ -779,7 +807,7 @@ async fn no_secret_is_resolved_for_a_client_that_cannot_be_created() {
         let resolved = Arc::new(Mutex::new(0));
         let count = Arc::clone(&resolved);
         let error = connect(
-            hosts(&["a.example"]),
+            offering(&["a.example"]).fetcher(),
             world.enclave_for(),
             Arc::new(Recording::default()),
             settings(None),
@@ -802,7 +830,7 @@ async fn a_secret_that_cannot_be_resolved_fails_the_client_with_its_error() {
     unstuck(async {
         let world = World::new(vec![("a.example", vec![good("a")])]);
         let error = connect(
-            hosts(&["a.example"]),
+            offering(&["a.example"]).fetcher(),
             world.enclave_for(),
             Arc::new(Recording::default()),
             settings(None),
@@ -832,7 +860,7 @@ async fn the_timeout_bounds_discovery_and_the_fallback_together() {
         // Discovery spends its 30 seconds, and the fallback would take 20.
         let started = tokio::time::Instant::now();
         let error = connect(
-            std::future::pending(),
+            Atc::new([Answer::Never]).fetcher(),
             world.enclave_for(),
             Arc::new(Recording::default()),
             settings(Some(Duration::from_secs(40))),
@@ -926,7 +954,7 @@ mod options {
             // A pinned client cannot take a proxy: the client is refused
             // once its router is known.
             let error = connect(
-                hosts(&["a.example"]),
+                offering(&["a.example"]).fetcher(),
                 world.enclave_for(),
                 Arc::new(Recording::default()),
                 Settings {
@@ -957,7 +985,7 @@ mod options {
         let mode = Recording::default();
         let sent = Arc::clone(&mode.sent);
         let client = connect(
-            hosts(&["a.example"]),
+            offering(&["a.example"]).fetcher(),
             world.enclave_for(),
             Arc::new(mode),
             Settings {
@@ -1021,14 +1049,17 @@ mod options {
 }
 
 #[tokio::test(start_paused = true)]
-async fn each_router_that_discovery_tries_is_told_with_its_own_host() {
+async fn each_candidate_that_discovery_verifies_is_told_with_its_own_host() {
     unstuck(async {
         let world = World::new(vec![
             (
                 "forged.example",
                 vec![bad(ErrorKind::Attestation, "rejected")],
             ),
-            ("down.example", vec![bad(ErrorKind::Network, "refused")]),
+            (
+                "odd.example",
+                vec![bad(ErrorKind::Configuration, "unusable")],
+            ),
             (FALLBACK_ROUTER, vec![good("fallback")]),
         ]);
         let (notify, log) = observer();
@@ -1036,15 +1067,18 @@ async fn each_router_that_discovery_tries_is_told_with_its_own_host() {
             let enclave_for = world.enclave_for();
             move |host: &str| enclave_for(host).map(|enclave| enclave.notifying(notify.clone()))
         };
-        let transport = discover(
-            hosts(&["forged.example", "down.example"]),
-            enclave_for,
-            Arc::new(Recording::default()),
-        )
-        .await
-        .unwrap();
-        // The skipped routers and the fallback, each once and with its own
-        // host; the last verification is the chosen router's.
+        let atc = Atc::new([
+            Answer::Router("forged.example"),
+            Answer::Stale("stale.example"),
+            Answer::Router("odd.example"),
+            Answer::Router("not a host"),
+        ]);
+        let transport = discover(atc.fetcher(), enclave_for, Arc::new(Recording::default()))
+            .await
+            .unwrap();
+        // The rejected candidates and the fallback, each once and with its
+        // own host; a failed fetch is not told; the last verification is
+        // the chosen router's.
         assert_eq!(
             *log.lock().unwrap(),
             [
@@ -1053,8 +1087,12 @@ async fn each_router_that_discovery_tries_is_told_with_its_own_host() {
                     Err("attestation error: rejected".to_owned())
                 ),
                 (
-                    "down.example".to_owned(),
-                    Err("network error: refused".to_owned())
+                    "stale.example".to_owned(),
+                    Err("attestation error: the document answers another nonce".to_owned())
+                ),
+                (
+                    "odd.example".to_owned(),
+                    Err("configuration error: unusable".to_owned())
                 ),
                 (FALLBACK_ROUTER.to_owned(), Ok("fallback")),
             ]

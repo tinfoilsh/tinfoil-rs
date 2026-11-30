@@ -7,7 +7,7 @@ use std::time::Duration;
 use reqwest::Url;
 
 use crate::error::Error;
-use crate::fetchers::{self, AttestationFetcher, RouterListFetcher};
+use crate::fetchers::{self, AttestationFetcher, RouterAttestationFetcher};
 use crate::internal::attested::{AttestedClient, Settings, mode_for};
 use crate::internal::enclave::{self, Enclave};
 use crate::internal::{cachesecret, router, system_clock};
@@ -19,10 +19,10 @@ use crate::verifier::{BoxError, ConfigTrust, Policy, VerificationReport, Verifie
 /// discovered.
 ///
 /// Tinfoil's router serves the inference API for every model. The client
-/// finds one when it is created: it tries the routers of Tinfoil's
-/// published list in a random order, takes the first that passes
-/// verification, and otherwise
-/// `inference.tinfoil.sh`. From then on it behaves as an
+/// finds one when it is created: it asks Tinfoil for a router together
+/// with that router's attestation document, takes the first router that
+/// passes verification, asking again without the routers that failed, and
+/// otherwise `inference.tinfoil.sh`. From then on it behaves as an
 /// [`EnclaveHttpClient`](crate::EnclaveHttpClient) for that router: it
 /// verifies the same router again when the verification expires or the
 /// router stops holding the attested keys, and refuses a request to any
@@ -46,7 +46,7 @@ impl RouterHttpClient {
     pub fn builder() -> RouterHttpClientBuilder {
         RouterHttpClientBuilder {
             options: RouteOptions::default(),
-            router_list_fetcher: None,
+            router_attestation_fetcher: None,
         }
     }
 
@@ -135,14 +135,17 @@ impl fmt::Debug for RouterHttpClient {
 #[must_use = "a builder does nothing until `connect` is called"]
 pub struct RouterHttpClientBuilder {
     options: RouteOptions,
-    router_list_fetcher: Option<Arc<dyn RouterListFetcher>>,
+    router_attestation_fetcher: Option<Arc<dyn RouterAttestationFetcher>>,
 }
 
 impl fmt::Debug for RouterHttpClientBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RouterHttpClientBuilder")
             .field("options", &self.options)
-            .field("router_list_fetcher", &self.router_list_fetcher.is_some())
+            .field(
+                "router_attestation_fetcher",
+                &self.router_attestation_fetcher.is_some(),
+            )
             .finish()
     }
 }
@@ -173,7 +176,7 @@ impl RouterHttpClientBuilder {
     /// router again.
     ///
     /// Return an error to reject the router. During discovery the client
-    /// then moves on to the next router. Afterwards the verification fails
+    /// then excludes it and obtains another candidate. Afterwards the verification fails
     /// with an attestation error that has the returned error as its
     /// source, and it is not tried again. Requests wait while the check
     /// runs, and it may be called from several threads at once.
@@ -241,11 +244,13 @@ impl RouterHttpClientBuilder {
     }
 
     /// How the client obtains attestation documents, in place of fetching
-    /// them directly from the enclave: an [`AttestationRelay`], or any
-    /// [`AttestationFetcher`], such as an async closure. It is used for
-    /// every verification: for each router that discovery tries, for the
-    /// fallback router, and whenever the client verifies its router again. Whatever it returns is verified as a
-    /// directly fetched document is.
+    /// them directly from the router: an [`AttestationRelay`], or any
+    /// [`AttestationFetcher`], such as an async closure. It is used for the
+    /// fallback router and whenever the client verifies its router again.
+    /// The documents of the candidates that discovery tries come from the
+    /// router fetch instead (see
+    /// [`fetch_router_attestation`](Self::fetch_router_attestation)).
+    /// Whatever it returns is verified as a directly fetched document is.
     ///
     /// [`AttestationRelay`]: crate::AttestationRelay
     /// [`AttestationFetcher`]: crate::AttestationFetcher
@@ -254,19 +259,20 @@ impl RouterHttpClientBuilder {
         self
     }
 
-    /// How the client obtains its candidate routers, in place of fetching
-    /// Tinfoil's list from `https://atc.tinfoil.sh/routers`: a
-    /// [`RouterListRelay`], or any [`RouterListFetcher`], such as an async
-    /// closure. Discovery still runs: the list only proposes routers, each
-    /// of which is verified before it is used, and an error counts as an
-    /// empty list, after which the client falls back to
-    /// `inference.tinfoil.sh`. See [`RouterListFetcher`] for what the list
+    /// How the client obtains each candidate router together with its
+    /// attestation document, in place of fetching them from
+    /// `https://atc.tinfoil.sh/router-attestation`: a
+    /// [`RouterAttestationRelay`], or any [`RouterAttestationFetcher`],
+    /// such as an async closure. Discovery runs on its candidates as on
+    /// Tinfoil's: it verifies each one, excludes the ones that fail from
+    /// the next fetch, and falls back to `inference.tinfoil.sh` when a
+    /// fetch fails. See [`RouterAttestationFetcher`] for what the router
     /// source is trusted with.
     ///
-    /// [`RouterListRelay`]: crate::RouterListRelay
-    /// [`RouterListFetcher`]: crate::RouterListFetcher
-    pub fn fetch_router_list(mut self, fetcher: impl RouterListFetcher) -> Self {
-        self.router_list_fetcher = Some(Arc::new(fetcher));
+    /// [`RouterAttestationRelay`]: crate::RouterAttestationRelay
+    /// [`RouterAttestationFetcher`]: crate::RouterAttestationFetcher
+    pub fn fetch_router_attestation(mut self, fetcher: impl RouterAttestationFetcher) -> Self {
+        self.router_attestation_fetcher = Some(Arc::new(fetcher));
         self
     }
 
@@ -281,16 +287,19 @@ impl RouterHttpClientBuilder {
     /// 3. The verifier cannot be built from the policy. The verifier's
     ///    usage error is the source.
     ///
-    /// Then discovery runs, for at most 30 seconds in all. The router list
-    /// is fetched; a list that cannot be fetched or read counts as empty.
-    /// Its routers are tried one at a time, in a random order, each
-    /// with a single verification, and the first that passes,
+    /// Then discovery runs, for at most 30 seconds in all. Each candidate
+    /// router comes from Tinfoil's router endpoint, or from
+    /// `fetch_router_attestation`, together with its attestation document
+    /// for a fresh nonce. Its document is verified once, as the document of
+    /// the host that the fetch named, and the first router that passes,
     /// `verification_check` included, becomes the client's router. A
-    /// router that fails, for whatever reason, is skipped. When none
-    /// passes, or the 30 seconds run out, the client verifies
-    /// `inference.tinfoil.sh`, and a failure of that verification is the
-    /// error returned, as
+    /// router that fails, for whatever reason, is excluded from the next
+    /// fetch and never tried again. When a fetch fails, or the 30 seconds
+    /// run out, the client verifies `inference.tinfoil.sh`, and a failure
+    /// of that verification is the error returned, as
     /// [`ensure_verified`](RouterHttpClient::ensure_verified) reports it.
+    /// When the operating system's random number generator supplies no
+    /// nonce, the error is of [`ErrorKind::Random`](crate::ErrorKind::Random).
     ///
     /// The client keeps the router that it chose: it verifies that router
     /// again when it must, and never discovers another. Every `connect`
@@ -306,11 +315,13 @@ impl RouterHttpClientBuilder {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future stops discovery and closes its connections. No
-    /// client exists.
+    /// Dropping the future stops discovery, drops the router attestation
+    /// fetcher's future in progress and closes its connections. No client
+    /// exists, and the client does not fall back.
     pub async fn connect(self) -> Result<RouterHttpClient, Error> {
         let fetch = fetchers::attestation_fetch(self.options.common.attestation_fetcher.clone());
-        let list_fetcher = self.router_list_fetcher.clone();
+        let fetch_router =
+            fetchers::router_attestation_fetch(self.router_attestation_fetcher.clone());
         let (fallback, settings) = self.prepare()?;
         let mode = mode_for(settings.mode)?;
         // Every router is verified under the policy that was checked, and
@@ -333,14 +344,14 @@ impl RouterHttpClientBuilder {
                 Arc::clone(&fetch),
             ))
         };
-        let list = async move {
-            match list_fetcher {
-                Some(fetcher) => fetchers::router_list(fetcher).await,
-                None => router::router_list().await,
-            }
-        };
-        let inner =
-            router::connect(list, enclave_for, mode, settings, cachesecret::resolve).await?;
+        let inner = router::connect(
+            fetch_router,
+            enclave_for,
+            mode,
+            settings,
+            cachesecret::resolve,
+        )
+        .await?;
         Ok(RouterHttpClient {
             inner: Arc::new(inner),
         })

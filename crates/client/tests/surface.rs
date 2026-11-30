@@ -20,8 +20,8 @@ use tinfoil::reqwest::{Method, Request, Response, Url};
 use tinfoil::verifier::{BoxError, Policy, VerificationReport, VerifiedFacts};
 use tinfoil::{
     AttestationFetcher, AttestationRelay, EnclaveHttpClient, EnclaveHttpClientBuilder, Error,
-    ErrorKind, FetchFuture, RequestBuilder, RouterHttpClient, RouterHttpClientBuilder,
-    RouterListFetcher, RouterListRelay, Transport, Trust, VERSION,
+    ErrorKind, FetchFuture, RequestBuilder, RouterAttestation, RouterAttestationFetcher,
+    RouterAttestationRelay, RouterHttpClient, RouterHttpClientBuilder, Transport, Trust, VERSION,
 };
 
 fn handle<T: Clone + Send + Sync + std::fmt::Debug + 'static>() {}
@@ -96,17 +96,18 @@ fn the_accessors_have_their_signatures() {
 #[test]
 fn the_fetchers_are_traits_that_async_closures_and_the_relays_implement() {
     fn attestation<T: AttestationFetcher>(_: &T) {}
-    fn router_list<T: RouterListFetcher>(_: &T) {}
+    fn router_attestation<T: RouterAttestationFetcher>(_: &T) {}
     let _: fn(&str) -> Result<AttestationRelay, Error> = |url| AttestationRelay::new(url);
-    let _: fn(&str) -> Result<RouterListRelay, Error> = |url| RouterListRelay::new(url);
+    let _: fn(&str) -> Result<RouterAttestationRelay, Error> =
+        |url| RouterAttestationRelay::new(url);
     let relay = AttestationRelay::new("https://app.example/tinfoil").expect("a relay");
-    let list = RouterListRelay::new("http://localhost:8080/tinfoil").expect("a relay");
+    let router = RouterAttestationRelay::new("http://localhost:8080/tinfoil").expect("a relay");
     let _: &Url = relay.url();
-    let _: &Url = list.url();
+    let _: &Url = router.url();
     attestation(&relay);
-    router_list(&list);
+    router_attestation(&router);
     handle::<AttestationRelay>();
-    handle::<RouterListRelay>();
+    handle::<RouterAttestationRelay>();
 
     let fetch = |host: String, nonce: [u8; 32]| async move {
         let _ = (host, nonce);
@@ -116,9 +117,13 @@ fn the_fetchers_are_traits_that_async_closures_and_the_relays_implement() {
     let nonce = tinfoil::verifier::random_nonce().expect("a nonce");
     let future: FetchFuture<Vec<u8>> = fetch.fetch_attestation("h".into(), nonce);
     drop(future);
-    let routers = || async { Ok::<Vec<String>, BoxError>(Vec::new()) };
-    router_list(&routers);
-    let future: FetchFuture<Vec<String>> = routers.fetch_router_list();
+    let routers = |nonce: [u8; 32], exclude: Vec<String>| async move {
+        let _ = (nonce, exclude);
+        Ok::<(String, Vec<u8>), BoxError>(("router.example".to_owned(), Vec::new()))
+    };
+    router_attestation(&routers);
+    let future: FetchFuture<RouterAttestation> =
+        routers.fetch_router_attestation(nonce, vec!["a.example".to_owned()]);
     drop(future);
 
     let _: EnclaveHttpClientBuilder = EnclaveHttpClient::builder("e.example", Trust::repo("o/n"))
@@ -126,8 +131,8 @@ fn the_fetchers_are_traits_that_async_closures_and_the_relays_implement() {
         .fetch_attestation(fetch);
     let _: RouterHttpClientBuilder = RouterHttpClient::builder()
         .fetch_attestation(relay)
-        .fetch_router_list(list)
-        .fetch_router_list(routers);
+        .fetch_router_attestation(router)
+        .fetch_router_attestation(routers);
 }
 
 #[test]

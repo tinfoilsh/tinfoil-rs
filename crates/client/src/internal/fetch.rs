@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::header::HeaderMap;
 use reqwest::{Client, ClientBuilder, Url};
 
 use crate::error::{Error, ErrorKind};
@@ -110,8 +111,8 @@ pub(crate) fn relay_client_for(url: &Url) -> Result<Client, Error> {
         .map_err(|error| Error::wrap(ErrorKind::Configuration, error))
 }
 
-/// A `reqwest` client for material that is not attested yet: documents
-/// and the router list.
+/// A `reqwest` client for material that is not attested yet: documents,
+/// and candidate routers with their documents.
 ///
 /// - Certificates are checked in the standard way against the root
 ///   certificates that are compiled in, on the `ring` provider. The
@@ -282,6 +283,18 @@ pub(crate) async fn get_bounded(
     timeout: Duration,
     what: &'static str,
 ) -> Result<Vec<u8>, Error> {
+    let (body, _) = get_bounded_with_headers(client, url, limit, timeout, what).await?;
+    Ok(body)
+}
+
+/// [`get_bounded`], which also returns the headers of the final response.
+pub(crate) async fn get_bounded_with_headers(
+    client: &Client,
+    url: Url,
+    limit: usize,
+    timeout: Duration,
+    what: &'static str,
+) -> Result<(Vec<u8>, HeaderMap), Error> {
     let host = url.host_str().unwrap_or_default().to_owned();
     let fetch = async {
         let mut response = client
@@ -305,6 +318,7 @@ pub(crate) async fn get_bounded(
         {
             return Err(too_large());
         }
+        let headers = response.headers().clone();
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(from_reqwest)? {
             if chunk.len() > limit.saturating_sub(body.len()) {
@@ -312,7 +326,7 @@ pub(crate) async fn get_bounded(
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(body)
+        Ok((body, headers))
     };
     match tokio::time::timeout(timeout, fetch).await {
         Ok(result) => result,

@@ -89,6 +89,18 @@ impl Script {
         self.calls.load(Ordering::SeqCst)
     }
 
+    /// The result of the next step, for a verification that does not wait,
+    /// such as that of a document that the caller obtained; the step must
+    /// be [`Step::Ready`]. It counts as a call.
+    pub(crate) fn next_ready(&self) -> Result<Record, Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match self.steps.lock().unwrap().pop_front() {
+            Some(Step::Ready(result)) => result,
+            Some(_) => panic!("a step that waits, for a verification that cannot"),
+            None => Err(Error::network("the script has no step left")),
+        }
+    }
+
     pub(crate) fn source(self: &Arc<Self>) -> Source<Record> {
         let script = Arc::clone(self);
         Arc::new(move || {
