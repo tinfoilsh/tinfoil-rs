@@ -132,7 +132,7 @@ The `Trust` argument names who vouches for the enclave's config. It is one of:
 
 The same name can belong to different owners as a repository and as a project, so neither is satisfied by the other's collateral. An empty repository or project, and an empty list of registry IDs, are configuration errors.
 
-`RouterHttpClient::connect()` takes no host: it tries the routers of Tinfoil's published list in a random order and keeps the first that passes verification, or else `inference.tinfoil.sh`.
+`RouterHttpClient::connect()` takes no host: it asks Tinfoil's router endpoint for a router together with that router's attestation document, keeps the first router that passes verification, asking again without the routers that failed, and otherwise uses `inference.tinfoil.sh`.
 
 On every client, `ensure_verified()` returns the report of a verification that is valid now (verifying first if needed), `reverify()` verifies again unconditionally, `current_verification()` returns the report of the verification that requests are bound to now without I/O, or `None` once it has expired or a failure has discarded it, and `last_verification_attempt()` returns the outcome of the most recent attempt without I/O: its report, or the error that the client reported for it, so that a failed re-verification replaces an earlier success. The two differ after a re-verification that fails with a network error: the last attempt is that error, while the current verification is still the earlier report, under which requests still go through. The `on_verification_attempt` option is called with the host and the outcome of every attempt, a retry and each router that discovery tries included, outside the client's locks. When `reverify()` fails with an attestation error, the client discards the previous verification even if it is still fresh, and closes its idle connections: the next request verifies again, and is not sent if that verification fails too. A network or a configuration error leaves the previous verification in place until it expires. On the OpenAI client, `http_client()` returns the HTTP client underneath as an `AttestedHttpClient`, which has these methods and the request methods; match on it for the concrete client.
 
@@ -174,10 +174,10 @@ The proxy URL must be absolute and use HTTPS, without credentials, a query strin
 
 ## Reaching only your own origin
 
-A client fetches two things besides its requests: each enclave's attestation document, directly from the enclave, and, on the router route, the list of candidate routers, from `https://atc.tinfoil.sh/routers`. The builders' `fetch_attestation(..)` and `fetch_router_list(..)` let you choose how they are obtained, so that a client in a browser-like environment, or one that should not reveal its IP address to enclaves, reaches only your origin. Together with an EHBP proxy URL, every request goes there:
+A client fetches two things besides its requests: each enclave's attestation document, directly from the enclave, and, on the router route, each candidate router together with its document, from `https://atc.tinfoil.sh/router-attestation`. The builders' `fetch_attestation(..)` and `fetch_router_attestation(..)` let you choose how they are obtained, so that a client in a browser-like environment, or one that should not reveal its IP address to enclaves, reaches only your origin. Together with an EHBP proxy URL, every request goes there:
 
 ```rust,no_run
-use tinfoil::{AttestationRelay, RouterHttpClient, RouterListRelay, Transport};
+use tinfoil::{AttestationRelay, RouterAttestationRelay, RouterHttpClient, Transport};
 
 async fn through_my_origin() -> Result<RouterHttpClient, tinfoil::Error> {
     RouterHttpClient::builder()
@@ -187,14 +187,16 @@ async fn through_my_origin() -> Result<RouterHttpClient, tinfoil::Error> {
         })
         // GET https://app.example/tinfoil/.well-known/tinfoil-attestation?nonce=..&enclave=..
         .fetch_attestation(AttestationRelay::new("https://app.example/tinfoil")?)
-        // GET https://app.example/tinfoil/routers
-        .fetch_router_list(RouterListRelay::new("https://app.example/tinfoil")?)
+        // GET https://app.example/tinfoil/router-attestation?nonce=..&exclude=..
+        .fetch_router_attestation(RouterAttestationRelay::new("https://app.example/tinfoil")?)
         .connect()
         .await
 }
 ```
 
-The attestation relay forwards each request to `https://<enclave>/.well-known/tinfoil-attestation?nonce=<nonce>` and returns the body unchanged; it should forward only to the enclave hosts that you expect, so that it is not an open proxy. The router-list relay forwards to `https://atc.tinfoil.sh/routers`. A relay URL follows the rules of a proxy URL, and an invalid one is an error of `new`. Neither option changes what is trusted: every document is verified as a directly fetched one is, and discovery still runs and verifies every router. Any `Fn(String, [u8; 32])` closure whose future returns `Result<Vec<u8>, tinfoil::verifier::BoxError>` is an attestation fetcher too, and any `Fn()` closure whose future returns `Result<Vec<String>, tinfoil::verifier::BoxError>` is a router-list fetcher. A fetcher's error is a network error unless it is a `tinfoil::Error`, which keeps its kind; a router-list fetcher's error counts as an empty list.
+The attestation relay forwards each request to `https://<enclave>/.well-known/tinfoil-attestation?nonce=<nonce>` and returns the body unchanged; it should forward only to the enclave hosts that you expect, so that it is not an open proxy. The router attestation relay forwards each request to `https://atc.tinfoil.sh/router-attestation` with the same query, and returns the status, the body and the `Tinfoil-Router-Host` header unchanged; a relay on another origin than the page that uses it exposes that header with `Access-Control-Expose-Headers`. A relay URL follows the rules of a proxy URL, and an invalid one is an error of `new`. Neither option changes what is trusted: every document is verified as a directly fetched one is, and discovery still runs and verifies every router. During discovery, the candidates' documents come from the router fetch; the fallback's and every later verification's come from `fetch_attestation`, or directly from the router.
+
+Any `Fn(String, [u8; 32])` closure whose future returns `Result<Vec<u8>, tinfoil::verifier::BoxError>` is an attestation fetcher too, and any `Fn([u8; 32], Vec<String>)` closure whose future returns `Result<(String, Vec<u8>), tinfoil::verifier::BoxError>` is a router attestation fetcher: it receives the nonce and the hosts that discovery has rejected so far, and returns a router that is not among them, with its document for the nonce. An attestation fetcher's error is a network error unless it is a `tinfoil::Error`, which keeps its kind. A router attestation fetcher's error, a host that is not valid or that was excluded, and a document over 32 MiB are not reported: discovery falls back to `inference.tinfoil.sh`.
 
 ## Limits of the protection
 
@@ -211,7 +213,7 @@ The attestation relay forwards each request to `https://<enclave>/.well-known/ti
   | a response of the HTTP clients | no limit: the caller reads the body |
 
   Within the 64 MiB of a typed stream, async-openai holds each event until it ends and reads ahead of the caller, without a limit of its own; `chat_relaxed().create_stream` bounds each event. To download something larger than 64 MiB (a file's content, for example), send the request through `http_client()` and read the body as a stream.
-- **The router list is not trusted.** The list that `RouterHttpClient` discovers routers from is fetched over ordinary HTTPS, or through your `fetch_router_list`, and is only a list of candidates, which are tried in a random order: every router is verified like any other enclave before it is used. A wrong list can cause failed attempts within the 30 seconds that discovery may take, after which `inference.tinfoil.sh` is verified; it cannot make the client use an enclave that does not pass verification. An attestation document does not name the host that serves it, though, so the list source is trusted not to name a host that relays another router's attestation: in EHBP mode such a host would receive the request headers, an API key among them, although not the sealed bodies.
+- **The router source is not trusted to make a router pass.** `RouterHttpClient` obtains each candidate router, with its document, from Tinfoil's router endpoint over ordinary HTTPS, or through your `fetch_router_attestation`, and verifies the document against the nonce that it sent, like any other enclave's, before it uses the router. A wrong answer can cause failed attempts within the 30 seconds that discovery may take, after which `inference.tinfoil.sh` is verified; it cannot make the client use an enclave that does not pass verification. An attestation document does not name the host that serves it, though, so the router source is trusted not to pair a host with another router's document: in EHBP mode such a host would receive the request headers, an API key among them, although not the sealed bodies. In TLS mode it could only pass the connection through to the router that the document attests.
 
 ## What verification covers
 
@@ -347,13 +349,13 @@ These bounds are fixed:
 | operation | bound |
 |---|---|
 | fetching an attestation document | 30 seconds, 32 MiB |
-| router discovery (the list and every router that is tried) | 30 seconds in all; then `inference.tinfoil.sh` is verified |
+| router discovery (every router fetch and every candidate's verification) | 30 seconds in all, and 30 seconds and 32 MiB for each fetch; then `inference.tinfoil.sh` is verified |
 | an event of a relaxed chat stream | 16 MiB per line and per event |
 | a response body on the OpenAI clients | 1 MiB for an error response, 64 MiB for a successful one (see [Limits of the protection](#limits-of-the-protection)) |
 
 **Retries.**
 
-- A verification that fails with a network or attestation error is tried once more after one second. A configuration error and a rejection by `verification_check` are not tried again. During discovery, each listed router gets a single verification.
+- A verification that fails with a network or attestation error is tried once more after one second. A configuration error and a rejection by `verification_check` are not tried again. During discovery, each candidate router gets a single verification; one that fails is excluded from the next fetch.
 - A request that the enclave rejects because its keys changed is sent once more after a new verification, if its body can be sent again. A streamed body cannot; the OpenAI clients rebuild an upload once.
 - The OpenAI clients send a call again at most twice (three attempts) when the response has status `429` or `5xx`. The wait is half a second before the first retry and one second before the second, each shortened at random by up to a quarter. A response can name the wait itself, in `Retry-After-Ms` (milliseconds) or `Retry-After` (seconds, or a date in the form `Sun, 06 Nov 1994 08:49:37 GMT`; a date in another form is ignored, and the backoff applies); it is obeyed up to two minutes, or up to the `timeout` option if that is shorter. A response that asks for a longer wait is not tried again, and the call returns its error at once. A `429` whose error is `insufficient_quota` is not tried again; any other `429` is, also one whose body is not the API's error object, is larger than 1 MiB or cannot be read. An error of the SDK itself (a refused verification, a refused request, a failed connection, a deadline) is reported once. Nothing is tried again once a stream has started.
 - The HTTP clients do not retry on a status code.
