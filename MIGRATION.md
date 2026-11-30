@@ -413,9 +413,10 @@ the `tinfoil-verifier` crate:
   failure is a configuration error.
 - **Router discovery** asks `https://atc.tinfoil.sh/router-attestation` for
   a router together with its attestation document, verifies that document,
-  and asks again without each router that fails, within 30 seconds in all,
-  and then falls back to `inference.tinfoil.sh`. The request no longer
-  filters by platform.
+  and asks again without each router whose verification fails, within 30
+  seconds in all. A fetch that fails, or a response that names no valid
+  router, ends discovery at once. Discovery then falls back to
+  `inference.tinfoil.sh`. The request no longer filters by platform.
 - **TLS roots are compiled in**; the operating system's store is not read.
 
 ### Requests

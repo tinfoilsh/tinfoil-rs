@@ -349,7 +349,7 @@ These bounds are fixed:
 | operation | bound |
 |---|---|
 | fetching an attestation document | 30 seconds, 32 MiB |
-| router discovery (every router fetch and every candidate's verification) | 30 seconds in all, and 30 seconds and 32 MiB for each fetch; then `inference.tinfoil.sh` is verified |
+| router discovery (every router fetch and every candidate's verification) | 30 seconds in all, and 30 seconds for each fetch. A response body over 32 MiB is refused as it is read; a document over 32 MiB that a `fetch_router_attestation` closure returns is refused once it returns. Then `inference.tinfoil.sh` is verified |
 | an event of a relaxed chat stream | 16 MiB per line and per event |
 | a response body on the OpenAI clients | 1 MiB for an error response, 64 MiB for a successful one (see [Limits of the protection](#limits-of-the-protection)) |
 
