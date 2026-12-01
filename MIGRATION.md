@@ -419,6 +419,18 @@ the `tinfoil-verifier` crate:
   `inference.tinfoil.sh`. The request no longer filters by platform.
 - **TLS roots are compiled in**; the operating system's store is not read.
 
+Since 0.3.0-rc.5, the builders' `fetch_router_list(..)`, `RouterListFetcher`
+and `RouterListRelay` are removed, with the router list that they fetched.
+Use `fetch_router_attestation(..)` with a `RouterAttestationRelay` at the same
+relay URL; the relay forwards
+`GET {url}/router-attestation?nonce={hex}[&exclude={hosts}]` to
+`https://atc.tinfoil.sh/router-attestation` with the same query, and returns
+the status, the body and the `Tinfoil-Router-Host` header unchanged. A
+closure fetcher takes `(nonce, exclude)` and returns a `RouterAttestation`,
+the host of a router that `exclude` does not name and its document for
+`nonce`, instead of a list of hosts. A router host must have one spelling:
+any other is a failed fetch, which ends discovery with the fallback.
+
 ### Requests
 
 - **Only the bound origin.** A request to another origin is a configuration
