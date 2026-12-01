@@ -62,8 +62,8 @@ pub(crate) type Candidate = (String, Vec<u8>);
 ///    or the caller's router attestation fetcher. Each call is bounded
 ///    like an attestation fetch ([`fetch::FETCH_TIMEOUT`]).
 /// 2. A fetch fails when `fetch_router` returns an error, which is not
-///    kept, a host that is not a host with an optional port
-///    ([`authority_url`]), a host that discovery excluded, compared
+///    kept, a host that is not a router host ([`is_router_host`]), a host
+///    that discovery excluded, compared
 ///    without regard to ASCII case, or a document over
 ///    [`fetch::MAX_DOCUMENT_BYTES`]. A failed fetch ends discovery with
 ///    the fallback: Tinfoil's endpoint already tries a second router when
@@ -136,7 +136,9 @@ where
     let fetched =
         tokio::time::timeout(fetch::FETCH_TIMEOUT, fetch_router(nonce, excluded.to_vec()));
     let (host, document) = fetched.await.ok()?.ok()?;
-    authority_url(&host).ok()?;
+    if !is_router_host(&host) {
+        return None;
+    }
     if excluded
         .iter()
         .any(|excluded| excluded.eq_ignore_ascii_case(&host))
@@ -252,10 +254,67 @@ fn router_host(headers: &HeaderMap) -> Result<String, Error> {
     };
     let invalid = || {
         Error::network(format!(
-            "the {ROUTER_HOST_HEADER} header of the router attestation response is not a host with an optional port"
+            "the {ROUTER_HOST_HEADER} header of the router attestation response is not a DNS name or IP address with an optional port"
         ))
     };
     let host = value.to_str().map_err(|_| invalid())?;
-    authority_url(host).map_err(|_| invalid())?;
+    if !is_router_host(host) {
+        return Err(invalid());
+    }
     Ok(host.to_owned())
+}
+
+/// Whether `host` is a router host, which has only one spelling, so that a
+/// router that discovery excluded cannot come back under an alias such as
+/// `router-%61.example`. It is exactly one of:
+///
+/// - a DNS name or IPv4 address: one or more labels of ASCII letters,
+///   digits and `-`, separated by single dots, with no empty label, no
+///   trailing dot, each label at most 63 characters and the whole at most
+///   253 characters;
+/// - an IPv6 address in brackets, in its canonical RFC 5952 text form
+///   (compared without regard to ASCII case), with no zone;
+///
+/// optionally followed by `:` and a port from 1 to 65535 in decimal digits
+/// with no leading zero. It must also be a host with an optional port that
+/// an enclave host may be ([`authority_url`]), which refuses the spellings
+/// that URL parsing reads as an IPv4 address, such as `127.1`, so that
+/// discovery can always make the router's enclave.
+pub(crate) fn is_router_host(host: &str) -> bool {
+    one_spelling(host) && authority_url(host).is_ok()
+}
+
+/// The spelling rule of [`is_router_host`].
+fn one_spelling(host: &str) -> bool {
+    if let Some(bracketed) = host.strip_prefix('[') {
+        let Some((literal, rest)) = bracketed.split_once(']') else {
+            return false;
+        };
+        let canonical = literal
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|address| address.to_string().eq_ignore_ascii_case(literal));
+        return canonical && (rest.is_empty() || rest.strip_prefix(':').is_some_and(is_port));
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if is_port(port) => name,
+        Some(_) => return false,
+        None => host,
+    };
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Whether `port` is a port from 1 to 65535 in decimal digits with no
+/// leading zero.
+fn is_port(port: &str) -> bool {
+    !port.is_empty()
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }

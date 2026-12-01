@@ -122,12 +122,78 @@ fn the_router_is_the_one_host_that_the_response_header_names() {
         "127.1",
         "a b.example",
         "a.example,b.example",
+        "router-%61.example",
+        "a.example.",
+        "[2001:0db8::1]",
     ] {
         refused.push(headers(&[value.as_bytes()]));
     }
     for headers in refused {
         let error = router_host(&headers).expect_err("no router");
         assert_eq!(error.kind(), ErrorKind::Network, "{headers:?}");
+    }
+}
+
+#[test]
+fn a_router_host_has_only_one_spelling() {
+    let long_label = "a".repeat(64);
+    let label = "a".repeat(63);
+    let long_name = [label.as_str(); 4].join(".") + ".example";
+    let at_limit = [label.as_str(); 3].join(".") + "." + &"b".repeat(61);
+    assert_eq!(at_limit.len(), 253);
+    for host in [
+        "router.example",
+        "ROUTER.example",
+        "router.example:8443",
+        "a",
+        "192.0.2.1",
+        "192.0.2.1:443",
+        "[2001:db8::1]",
+        "[2001:DB8::1]:443",
+        "[::1]",
+        "a.example:65535",
+        at_limit.as_str(),
+        label.as_str(),
+    ] {
+        assert!(is_router_host(host), "{host:?} is refused");
+    }
+    for host in [
+        "",
+        "router-%61.example",
+        "a.example%3A443",
+        "a.example,b.example",
+        "a.example, b.example",
+        "a.example.",
+        "a..example",
+        ".a.example",
+        "a_b.example",
+        "router .example",
+        "https://a.example",
+        "a.example/path",
+        "user@a.example",
+        "a.example?q",
+        "a.example#f",
+        "[fe80::1%25en0]",
+        "[fe80::1%en0]",
+        "[2001:0db8::1]",
+        "[2001:db8:0:0:0:0:0:1]",
+        "[192.0.2.1]",
+        "[::1",
+        "[::1]x",
+        "[::1]:0",
+        "a.example:",
+        "a.example:0",
+        "a.example:0443",
+        "a.example:65536",
+        "a.example:+443",
+        "a:b:c",
+        "b\u{fc}cher.example",
+        // Read as an IPv4 address by URL parsing.
+        "127.1",
+        long_label.as_str(),
+        long_name.as_str(),
+    ] {
+        assert!(!is_router_host(host), "{host:?} is accepted");
     }
 }
 
@@ -470,6 +536,14 @@ async fn a_failed_fetch_ends_discovery_with_the_fallback() {
         ("an empty host", Answer::Router("")),
         ("the excluded host", Answer::Router("a.example")),
         ("the excluded host in capitals", Answer::Router("A.EXAMPLE")),
+        (
+            "the excluded host under an alias",
+            Answer::Router("%61.example"),
+        ),
+        (
+            "the excluded host with a trailing dot",
+            Answer::Router("a.example."),
+        ),
         ("an oversized document", Answer::Oversized("b.example")),
     ];
     for (case, failure) in failures {

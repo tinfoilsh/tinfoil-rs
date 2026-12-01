@@ -89,13 +89,23 @@ pub type RouterAttestation = (String, Vec<u8>);
 /// Discovery calls the fetcher with a fresh challenge `nonce` for each
 /// candidate, and with the hosts that it has rejected so far in `exclude`,
 /// in the order that it rejected them. The fetcher returns the host of a
-/// router that `exclude` does not name, with an optional port, and the
-/// bytes of that router's document for `nonce`. Discovery verifies the
+/// router that `exclude` does not name, and the bytes of that router's
+/// document for `nonce`.
+///
+/// A router has one valid spelling, so that an excluded router cannot come
+/// back under an alias: a DNS name or IPv4 address made of labels of ASCII
+/// letters, digits and `-` separated by single dots (no empty label, no
+/// trailing dot, each label at most 63 characters, the whole at most 253),
+/// or an IPv6 address in brackets in its canonical RFC 5952 form without a
+/// zone, optionally followed by `:` and a port from 1 to 65535 with no
+/// leading zero. Nothing else is accepted, no `%` or `,` among it, nor a
+/// spelling that URL parsing reads as an IPv4 address, such as `127.1`.
+/// Discovery verifies the
 /// document against `nonce` as the document of that host, so the fetcher
 /// only proposes a candidate: it can make verification fail, but it
 /// cannot make a router pass that would not pass otherwise. A router that
 /// fails verification is excluded from the next call. An error, a host
-/// that is not valid, a host that was excluded, compared without regard to
+/// that is not a valid spelling, a host that was excluded, compared without regard to
 /// ASCII case, or a document over 32 MiB ends discovery with the fallback,
 /// `inference.tinfoil.sh`, and is not reported. The fallback, and the
 /// chosen router whenever the client verifies it again, are verified
@@ -252,7 +262,8 @@ impl fmt::Debug for AttestationRelay {
 /// `Tinfoil-Router-Host` header as the router's host, and applies the
 /// bounds of a direct fetch: 30 seconds, 32 MiB, and no redirect to a URL
 /// that is not HTTPS. A failure to fetch, an error status, a body over the
-/// limit, and a missing, repeated or invalid `Tinfoil-Router-Host` header
+/// limit, and a missing or repeated `Tinfoil-Router-Host` header, or one
+/// that is not a valid router host (see [`RouterAttestationFetcher`]),
 /// are each a network error, which discovery treats as a failed fetch. The
 /// relay is not trusted to make a router pass verification; see
 /// [`RouterAttestationFetcher`] for what it is trusted with.
