@@ -81,6 +81,11 @@ pub(crate) fn fresh_at(evidence: &impl Evidence, now: SystemTime) -> bool {
 /// One attempt to obtain evidence: fetch a document and verify it.
 pub(crate) type Source<V> = Arc<dyn Fn() -> BoxFuture<Result<V, Error>> + Send + Sync + 'static>;
 
+/// Verifies a document that someone else obtained, as the enclave's
+/// document for a nonce: one attempt of [`Source`] without the fetch.
+pub(crate) type VerifyDocument<V> =
+    Arc<dyn Fn(&[u8], &[u8; NONCE_SIZE]) -> Result<V, Error> + Send + Sync + 'static>;
+
 /// Fetches the attestation document of a host for a nonce. The clients
 /// use [`fetch::document`].
 pub(crate) type Fetch = Arc<
@@ -107,6 +112,7 @@ pub(crate) struct Enclave<V: Evidence = VerificationReport> {
     #[cfg(test)]
     verifier: Option<Arc<Verifier>>,
     source: Source<V>,
+    verify_document: VerifyDocument<V>,
     check: Option<Check<V::Facts>>,
     on_verification_attempt: Option<Notify<V>>,
     clock: Clock,
@@ -200,24 +206,35 @@ impl Enclave<VerificationReport> {
     /// [`validate_transport_keys`] on the report's verified facts. The
     /// report, of a success or of a rejection, names the host
     /// ([`with_host`]), so that every report that a client hands out does.
+    ///
+    /// A document that someone else obtained
+    /// ([`verify_document`](Enclave::verify_document)) goes through the
+    /// same steps after the fetch, with the nonce that it answers.
     pub(crate) fn from_checked(checked: Checked, clock: Clock, fetch: Fetch) -> Self {
         let verifier = checked.verifier;
-        let source: Source<VerificationReport> = {
+        let verify_document: VerifyDocument<VerificationReport> = {
             let (host, pin) = (checked.host.clone(), checked.pin.clone());
             let verifier = Arc::clone(&verifier);
+            Arc::new(move |document, nonce| {
+                let report = with_host(verifier.verify_v3(document, nonce, &pin), &host)
+                    .map_err(from_verifier)?;
+                if let Some(facts) = report.verified_facts() {
+                    validate_transport_keys(facts)?;
+                }
+                Ok(report)
+            })
+        };
+        let source: Source<VerificationReport> = {
+            let host = checked.host.clone();
+            let verify = Arc::clone(&verify_document);
             Arc::new(move || {
-                let (host, pin) = (host.clone(), pin.clone());
-                let (verifier, fetch) = (Arc::clone(&verifier), Arc::clone(&fetch));
+                let host = host.clone();
+                let (verify, fetch) = (Arc::clone(&verify), Arc::clone(&fetch));
                 Box::pin(async move {
                     let nonce =
                         random_nonce().map_err(|error| Error::wrap(ErrorKind::Network, error))?;
-                    let document = fetch(host.clone(), nonce).await?;
-                    let report = with_host(verifier.verify_v3(&document, &nonce, &pin), &host)
-                        .map_err(from_verifier)?;
-                    if let Some(facts) = report.verified_facts() {
-                        validate_transport_keys(facts)?;
-                    }
-                    Ok(report)
+                    let document = fetch(host, nonce).await?;
+                    verify(&document, &nonce)
                 })
             })
         };
@@ -226,6 +243,7 @@ impl Enclave<VerificationReport> {
             #[cfg(test)]
             verifier: Some(verifier),
             source,
+            verify_document,
             check: checked.verification_check,
             on_verification_attempt: checked.on_verification_attempt,
             clock,
@@ -254,10 +272,23 @@ impl<V: Evidence> Enclave<V> {
             #[cfg(test)]
             verifier: None,
             source,
+            verify_document: Arc::new(|_, _| {
+                Err(Error::configuration(
+                    "this test's enclave verifies no document that it is given",
+                ))
+            }),
             check,
             on_verification_attempt: None,
             clock,
         }
+    }
+
+    /// This enclave, with `verify` in place of the verification of a
+    /// document that it is given.
+    #[cfg(test)]
+    pub(crate) fn verifying_documents(mut self, verify: VerifyDocument<V>) -> Self {
+        self.verify_document = verify;
+        self
     }
 
     /// This enclave, with `notify` as the observer of each attempt.
@@ -323,8 +354,26 @@ impl<V: Evidence> Enclave<V> {
         self.attempt().await
     }
 
+    /// Verifies `document`, the enclave's attestation document for `nonce`,
+    /// which the caller obtained, such as a router that discovery fetched
+    /// together with its document. It runs the steps of one attempt of
+    /// [`verify`](Self::verify) on it in place of a fetched document, and
+    /// makes that one attempt only, since a retry would need a new document
+    /// that answers a new nonce. The caller reports the outcome.
+    pub(crate) fn verify_document(
+        &self,
+        document: &[u8],
+        nonce: &[u8; NONCE_SIZE],
+    ) -> Result<V, Error> {
+        self.checked((self.verify_document)(document, nonce)?)
+    }
+
     async fn attempt(&self) -> Result<V, Error> {
-        let evidence = (self.source)().await?;
+        self.checked((self.source)().await?)
+    }
+
+    /// Steps 2 to 4 of an attempt, on the evidence that step 1 obtained.
+    fn checked(&self, evidence: V) -> Result<V, Error> {
         let Some(facts) = evidence.facts() else {
             return Err(Error::attestation(
                 "verification passed without verified facts",

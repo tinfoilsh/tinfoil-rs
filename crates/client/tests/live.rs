@@ -65,6 +65,61 @@ async fn the_router_is_discovered_verified_and_reached_over_a_pinned_connection(
     assert_eq!(refused.kind(), tinfoil::ErrorKind::Configuration);
 }
 
+/// Tinfoil's router endpoint serves the router attestation relay protocol
+/// itself, so the relay helper can fetch from it directly.
+#[tokio::test]
+#[ignore = "uses the network"]
+async fn the_router_endpoint_names_a_router_whose_document_answers_the_nonce() {
+    use std::sync::{Arc, Mutex};
+
+    use tinfoil::verifier::{ConfigTrust, Pin, Policy, Verifier, random_nonce};
+    use tinfoil::{RouterAttestationFetcher, RouterAttestationRelay};
+
+    const ROUTER: &str = "tinfoilsh/confidential-model-router";
+    let relay = RouterAttestationRelay::new("https://atc.tinfoil.sh").unwrap();
+    let nonce = random_nonce().unwrap();
+    let (host, document) =
+        tokio::time::timeout(TIMEOUT, relay.fetch_router_attestation(nonce, Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(!host.is_empty() && !host.contains('/'), "{host}");
+    let verifier = Verifier::new(ConfigTrust::PublicRegistry, Policy::default()).unwrap();
+    let report = verifier
+        .verify_v3(&document, &nonce, &Pin::repo(ROUTER).with_project(ROUTER))
+        .unwrap();
+    assert!(report.verified_facts().is_some());
+
+    // Discovery through the helper chooses the router that the endpoint
+    // names, and keeps the verification of the document that came with it.
+    let named = Arc::new(Mutex::new(Vec::new()));
+    let fetcher = {
+        let named = Arc::clone(&named);
+        move |nonce: [u8; 32], exclude: Vec<String>| {
+            let (relay, named) = (relay.clone(), Arc::clone(&named));
+            async move {
+                let (host, document) = relay.fetch_router_attestation(nonce, exclude).await?;
+                named.lock().unwrap().push(host.clone());
+                Ok::<_, tinfoil::verifier::BoxError>((host, document))
+            }
+        }
+    };
+    let client = RouterHttpClient::builder()
+        .fetch_router_attestation(fetcher)
+        .fetch_attestation(|_: String, _: [u8; 32]| async {
+            Err::<Vec<u8>, _>("discovery must not fetch the candidate's document again".into())
+        })
+        .timeout(TIMEOUT)
+        .connect()
+        .await
+        .unwrap();
+    let named = named.lock().unwrap().clone();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(client.enclave(), named[0]);
+    let report = client.last_verification_attempt().unwrap();
+    assert_eq!(report.metadata().host.as_deref(), Some(client.enclave()));
+}
+
 /// The tests of the OpenAI clients.
 #[cfg(feature = "openai")]
 mod openai {

@@ -4,17 +4,18 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::header::HeaderMap;
 use reqwest::{Client, Url};
 use tokio::time::Instant;
 
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::internal::attested::{AttestedClient, Settings, within};
 use crate::internal::enclave::{Enclave, Evidence};
 use crate::internal::fetch;
 use crate::internal::transport::base_url::authority_url;
 use crate::internal::transport::{Mode, Transport};
 use crate::options::Secret;
-use crate::verifier::Pin;
+use crate::verifier::{BoxError, NONCE_SIZE, Pin};
 
 #[cfg(test)]
 #[path = "router_tests.rs"]
@@ -29,77 +30,125 @@ pub(crate) fn router_pin() -> Pin {
     Pin::repo(ROUTER_NAME).with_project(ROUTER_NAME)
 }
 
-/// Where the list of routers is published.
-pub(crate) const ROUTER_LIST_URL: &str = "https://atc.tinfoil.sh/routers";
+/// The router endpoint that candidates come from when the caller supplies
+/// no router attestation fetcher.
+pub(crate) const ROUTER_ENDPOINT: &str = "https://atc.tinfoil.sh/";
 
-/// The router that is used when no router from the list verifies.
+/// The path of the router attestation endpoint under the base URL of a
+/// router endpoint, whose path ends in `/`.
+pub(crate) const ROUTER_ATTESTATION_PATH: &str = "router-attestation";
+
+/// The response header that names the router whose document a router
+/// fetch returns.
+pub(crate) const ROUTER_HOST_HEADER: &str = "Tinfoil-Router-Host";
+
+/// The router that is used when no candidate verifies.
 pub(crate) const FALLBACK_ROUTER: &str = "inference.tinfoil.sh";
 
-/// The bound on discovery as a whole: the list fetch and every probe.
+/// The bound on discovery as a whole: every router fetch and every
+/// verification of a candidate.
 pub(crate) const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
 
-/// The bound on the list fetch by itself. It equals the budget, which
-/// therefore ends the fetch first.
-pub(crate) const LIST_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// A candidate router: its host, with an optional port, and its attestation
+/// document for the nonce that it was fetched with.
+pub(crate) type Candidate = (String, Vec<u8>);
 
-/// The largest router list that is read.
-pub(crate) const MAX_ROUTER_LIST_BYTES: usize = 32 << 20;
-
-/// Returns a verified transport for the first router of `list` that passes
+/// Returns a verified transport for the first candidate router that passes
 /// verification, and otherwise for [`FALLBACK_ROUTER`].
 ///
-/// 1. `list` yields the hosts to try: for a client, [`router_list`] or the
-///    caller's router-list fetcher. They are put in a uniformly random
-///    order ([`shuffle`]), so that clients spread across routers, and
-///    tried one at a time, as often as they appear in the list.
-/// 2. `enclave_for` makes the enclave of a host, under the caller's policy
-///    and the router pin. A host that it refuses is skipped.
-/// 3. A probe is one verification without a retry, followed by binding
-///    `mode` to its keys, so that a router whose keys the mode cannot use
-///    is skipped as well. Whatever makes a probe fail (the network, the
-///    document, the caller's veto, a configuration error), the next host
-///    is tried, and the failure is not kept.
+/// 1. `fetch_router` obtains each candidate, together with its document,
+///    for a fresh nonce and the hosts that discovery has rejected so far,
+///    in the order that it rejected them: for a client, [`from_tinfoil`]
+///    or the caller's router attestation fetcher. Each call is bounded
+///    like an attestation fetch ([`fetch::FETCH_TIMEOUT`]).
+/// 2. A fetch fails when `fetch_router` returns an error, which is not
+///    kept, a host that is not a router host ([`is_router_host`]), a host
+///    that discovery excluded, compared
+///    without regard to ASCII case, or a document over
+///    [`fetch::MAX_DOCUMENT_BYTES`]. A failed fetch ends discovery with
+///    the fallback: Tinfoil's endpoint already tries a second router when
+///    the first serves no document.
+/// 3. `enclave_for` makes the enclave of the host, under the caller's
+///    policy and the router pin, and the document is verified as that
+///    enclave's document for the nonce that was sent for it, in one
+///    attempt, followed by binding `mode` to its keys, so that a router
+///    whose keys the mode cannot use is rejected as well. A rejected
+///    router, whatever the reason, is excluded from the next fetch and is
+///    never tried again, and its failure is not kept.
 /// 4. The first router that passes wins and keeps its verification, so the
 ///    client does not verify it a second time.
-/// 5. The list and all probes share [`DISCOVERY_BUDGET`]. When it runs
-///    out, what is in progress is dropped, which closes its connection,
-///    and no further router is tried.
+/// 5. Every fetch and verification shares [`DISCOVERY_BUDGET`]. When it
+///    runs out, the fetch in progress is dropped, which closes its
+///    connection, and no further candidate is obtained.
 /// 6. With no winner, [`FALLBACK_ROUTER`] is verified with the usual
-///    retry, outside the budget. Its failure is the error of discovery; a
+///    retry, its document fetched as every later verification fetches
+///    one, outside the budget. Its failure is the error of discovery; a
 ///    failed retry carries the first attempt.
 ///
-/// The list is untrusted: it only proposes hosts, and each one must pass
-/// the same verification as a host that the caller named.
+/// A candidate is untrusted: it must pass the same verification as a host
+/// that the caller named. A failure of the operating system's random
+/// number generator, which makes no nonce, is an error of
+/// [`ErrorKind::Random`](crate::ErrorKind::Random).
 ///
-/// Dropping the future drops the probe in progress and keeps nothing.
-pub(crate) async fn discover<V: Evidence>(
-    list: impl Future<Output = Vec<String>>,
+/// Dropping the future drops the fetch or the verification in progress and
+/// keeps nothing. The caller's cancellation therefore never falls back.
+pub(crate) async fn discover<V: Evidence, F>(
+    fetch_router: impl Fn([u8; NONCE_SIZE], Vec<String>) -> F,
     enclave_for: impl Fn(&str) -> Result<Enclave<V>, Error>,
     mode: Arc<dyn Mode<V>>,
-) -> Result<Transport<V>, Error> {
+) -> Result<Transport<V>, Error>
+where
+    F: Future<Output = Result<Candidate, BoxError>>,
+{
     // A budget too long to add to the present cannot happen; if it did,
     // discovery would go straight to the fallback.
     if let Some(deadline) = Instant::now().checked_add(DISCOVERY_BUDGET) {
-        let mut hosts = tokio::time::timeout_at(deadline, list)
-            .await
-            .unwrap_or_default();
-        order(&mut hosts);
-        for host in hosts {
-            if Instant::now() >= deadline {
+        let mut excluded: Vec<String> = Vec::new();
+        while Instant::now() < deadline {
+            let mut nonce = [0u8; NONCE_SIZE];
+            getrandom::fill(&mut nonce).map_err(Error::random)?;
+            let fetched =
+                tokio::time::timeout_at(deadline, candidate(&fetch_router, nonce, &excluded)).await;
+            let Ok(Some((host, document))) = fetched else {
                 break;
-            }
-            let Ok(enclave) = enclave_for(&host) else {
-                continue;
             };
-            let probe = Transport::connect(enclave, Arc::clone(&mode), false);
-            match tokio::time::timeout_at(deadline, probe).await {
-                Ok(Ok(transport)) => return Ok(transport),
-                Ok(Err(_)) => {}
-                Err(_) => break,
+            let enclave = enclave_for(&host)?;
+            match Transport::connect_with_document(enclave, Arc::clone(&mode), &document, &nonce) {
+                Ok(transport) => return Ok(transport),
+                Err(_) => excluded.push(host),
             }
         }
     }
     Transport::connect(enclave_for(FALLBACK_ROUTER)?, mode, true).await
+}
+
+/// Calls `fetch_router` with `nonce` and a copy of `excluded`, within the
+/// bound of an attestation fetch, and checks what it returns (rule 2 of
+/// [`discover`]). `None` is a failed fetch.
+async fn candidate<F>(
+    fetch_router: &impl Fn([u8; NONCE_SIZE], Vec<String>) -> F,
+    nonce: [u8; NONCE_SIZE],
+    excluded: &[String],
+) -> Option<Candidate>
+where
+    F: Future<Output = Result<Candidate, BoxError>>,
+{
+    let fetched =
+        tokio::time::timeout(fetch::FETCH_TIMEOUT, fetch_router(nonce, excluded.to_vec()));
+    let (host, document) = fetched.await.ok()?.ok()?;
+    if !is_router_host(&host) {
+        return None;
+    }
+    if excluded
+        .iter()
+        .any(|excluded| excluded.eq_ignore_ascii_case(&host))
+    {
+        return None;
+    }
+    if document.len() > fetch::MAX_DOCUMENT_BYTES {
+        return None;
+    }
+    Some((host, document))
 }
 
 /// Discovers a router and returns the client for it, within the `timeout`
@@ -111,157 +160,197 @@ pub(crate) async fn discover<V: Evidence>(
 /// a router, and after everything else that can fail, so that a client
 /// that cannot be created resolves no secret. Its error is returned as it
 /// is.
-pub(crate) async fn connect<V: Evidence>(
-    list: impl Future<Output = Vec<String>>,
+pub(crate) async fn connect<V: Evidence, F>(
+    fetch_router: impl Fn([u8; NONCE_SIZE], Vec<String>) -> F,
     enclave_for: impl Fn(&str) -> Result<Enclave<V>, Error>,
     mode: Arc<dyn Mode<V>>,
     settings: Settings,
     resolve: impl FnOnce(Option<Secret>) -> Result<Option<Secret>, Error>,
-) -> Result<AttestedClient<V>, Error> {
+) -> Result<AttestedClient<V>, Error>
+where
+    F: Future<Output = Result<Candidate, BoxError>>,
+{
     within(settings.timeout, async move {
-        let transport = discover(list, enclave_for, mode).await?;
+        let transport = discover(fetch_router, enclave_for, mode).await?;
         AttestedClient::new_with(transport, settings, resolve)
     })
     .await
 }
 
-/// Puts `routers` in a uniformly random order: a Fisher-Yates shuffle
-/// driven by a generator that one read of the operating system's random
-/// bytes seeds, so that a long list costs no system call per entry. When
-/// the operating system supplies no random bytes, the order stays as it
-/// is. The order spreads clients across routers; it protects nothing, so
-/// the generator need not be cryptographic.
-pub(crate) fn shuffle(routers: &mut [String]) {
-    let mut seed = [0u8; 8];
-    if getrandom::fill(&mut seed).is_err() {
-        return;
+/// Where a candidate router is fetched from the router endpoint at `base`,
+/// whose path ends in `/`: [`ROUTER_ATTESTATION_PATH`] joined under its
+/// path, with `nonce` in lowercase hex and, when `exclude` is not empty,
+/// the excluded hosts, each encoded as a query value and joined by
+/// commas.
+pub(crate) fn attestation_url(base: &Url, nonce: &[u8; NONCE_SIZE], exclude: &[String]) -> Url {
+    let mut url = base.clone();
+    let path = format!("{}{ROUTER_ATTESTATION_PATH}", url.path());
+    url.set_path(&path);
+    let mut query = format!("nonce={}", fetch::lower_hex(nonce));
+    if !exclude.is_empty() {
+        let hosts: Vec<String> = exclude
+            .iter()
+            .map(|host| url::form_urlencoded::byte_serialize(host.as_bytes()).collect())
+            .collect();
+        query.push_str("&exclude=");
+        query.push_str(&hosts.join(","));
     }
-    let mut random = SplitMix64(u64::from_le_bytes(seed));
-    for last in (1..routers.len()).rev() {
-        let Some(pick) = random.below(last.saturating_add(1)) else {
-            return;
-        };
-        routers.swap(last, pick);
-    }
+    url.set_query(Some(&query));
+    url
 }
 
-/// The SplitMix64 generator.
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// A uniformly random number below `bound`, which is not zero, by
-    /// rejection sampling.
-    fn below(&mut self, bound: usize) -> Option<usize> {
-        let bound = u64::try_from(bound).ok()?;
-        // The largest multiple of `bound` that a `u64` holds, so that
-        // every remainder below `bound` is equally likely.
-        let limit = u64::MAX.checked_sub(u64::MAX.checked_rem(bound)?)?;
-        loop {
-            let value = self.next();
-            if value < limit {
-                return usize::try_from(value.checked_rem(bound)?).ok();
-            }
-        }
-    }
-}
-
-/// The order in which discovery tries the routers: [`shuffle`].
-#[cfg(not(test))]
-fn order(routers: &mut [String]) {
-    shuffle(routers);
-}
-
-/// A way to order the routers that discovery tries.
-#[cfg(test)]
-type Order = fn(&mut [String]);
-
-#[cfg(test)]
-thread_local! {
-    /// The order of discovery in this thread's tests: the order of the list,
-    /// unless a test sets one.
-    pub(crate) static TEST_ORDER: std::cell::Cell<Option<Order>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// The order in which discovery tries the routers in tests: the one that
-/// the test set, or the order of the list.
-#[cfg(test)]
-fn order(routers: &mut [String]) {
-    if let Some(order) = TEST_ORDER.get() {
-        order(routers);
-    }
-}
-
-/// The hosts of Tinfoil's router list, fetched from [`ROUTER_LIST_URL`].
-/// Any failure is an empty list.
+/// Fetches a candidate router and its document for `nonce` from Tinfoil's
+/// router endpoint ([`ROUTER_ENDPOINT`]), as [`fetch_through`] does.
 ///
 /// The fetch is that of unattested material: standard certificate checks
 /// against the compiled-in roots, redirects to `https://` URLs only and at
 /// most ten requests in a chain, no connection kept, and a client that
 /// never sends a loopback request to a proxy from the environment.
-pub(crate) async fn router_list() -> Vec<String> {
-    let Ok(url) = Url::parse(ROUTER_LIST_URL) else {
-        return Vec::new();
-    };
-    let Ok(client) = fetch::plain_client_for(&url) else {
-        return Vec::new();
-    };
-    list_through(&client, url, MAX_ROUTER_LIST_BYTES, LIST_FETCH_TIMEOUT).await
+pub(crate) async fn from_tinfoil(
+    nonce: [u8; NONCE_SIZE],
+    exclude: Vec<String>,
+) -> Result<Candidate, Error> {
+    let base = Url::parse(ROUTER_ENDPOINT)
+        .map_err(|error| Error::wrap(ErrorKind::Configuration, error))?;
+    let url = attestation_url(&base, &nonce, &exclude);
+    let client = fetch::plain_client_for(&url)?;
+    fetch_through(&client, url).await
 }
 
-/// The hosts of the router list that a relay at `url` serves, fetched and
-/// read as [`router_list`] reads Tinfoil's. A failure is a network error,
-/// a body that is not a router list among them.
-pub(crate) async fn relayed_list(url: Url) -> Result<Vec<String>, Error> {
+/// Fetches a candidate router and its document from a relay's `url`, as
+/// [`fetch_through`] does. The relay URL follows the rules of a proxy URL,
+/// so it may be plaintext to a loopback host; a redirect still goes to
+/// `https://` URLs only.
+pub(crate) async fn relayed(url: Url) -> Result<Candidate, Error> {
     let client = fetch::relay_client_for(&url)?;
-    let body = fetch::get_bounded(
-        &client,
+    fetch_through(&client, url).await
+}
+
+/// Fetches `url` with `client` and the SDK headers, with the bounds of an
+/// attestation fetch, and returns the router that the
+/// [`ROUTER_HOST_HEADER`] response header names, with the response body as
+/// its document. Every failure is a network error: a failure to fetch, a
+/// status above 299, a body over [`fetch::MAX_DOCUMENT_BYTES`], and a
+/// header that is missing, repeated or not a host with an optional port.
+async fn fetch_through(client: &Client, url: Url) -> Result<Candidate, Error> {
+    let (document, headers) = fetch::get_bounded_with_headers(
+        client,
         url,
-        MAX_ROUTER_LIST_BYTES,
-        LIST_FETCH_TIMEOUT,
-        "router list",
+        fetch::MAX_DOCUMENT_BYTES,
+        fetch::FETCH_TIMEOUT,
+        "router attestation document",
     )
     .await?;
-    parse_router_list(&body)
-        .ok_or_else(|| Error::network("the relayed router list is not a JSON array of hosts"))
+    Ok((router_host(&headers)?, document))
 }
 
-/// The hosts of the router list at `url`, fetched with `client`. A fetch
-/// that fails, takes longer than `timeout`, ends in a status above 299 or
-/// yields more than `limit` bytes, and a body that is not a router list
-/// ([`parse_router_list`]), are all an empty list: discovery then falls
-/// back.
-async fn list_through(client: &Client, url: Url, limit: usize, timeout: Duration) -> Vec<String> {
-    fetch::get_bounded(client, url, limit, timeout, "router list")
-        .await
-        .ok()
-        .and_then(|body| parse_router_list(&body))
-        .unwrap_or_default()
+/// The router that a router fetch's response names.
+fn router_host(headers: &HeaderMap) -> Result<String, Error> {
+    let mut values = headers.get_all(ROUTER_HOST_HEADER).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return Err(Error::network(format!(
+            "the router attestation response does not carry exactly one {ROUTER_HOST_HEADER} header"
+        )));
+    };
+    let invalid = || {
+        Error::network(format!(
+            "the {ROUTER_HOST_HEADER} header of the router attestation response is not a DNS name or IP address with an optional port"
+        ))
+    };
+    let host = value.to_str().map_err(|_| invalid())?;
+    if !is_router_host(host) {
+        return Err(invalid());
+    }
+    Ok(host.to_owned())
 }
 
-/// The hosts of a router list, in its order, repeated entries included.
+/// Whether `host` is a router host, which has only one spelling, so that a
+/// router that discovery excluded cannot come back under an alias such as
+/// `router-%61.example`. It is exactly one of:
 ///
-/// `None` when `body` is not one JSON array whose entries are all strings
-/// or `null`: one entry of another type refuses the whole list. Of the
-/// entries, those that are not a host with an optional port
-/// ([`authority_url`]) are left out, a `null` among them: an empty string,
-/// a URL, a host with a path, or a host with whitespace around it. A host
-/// is kept as it is written.
-pub(crate) fn parse_router_list(body: &[u8]) -> Option<Vec<String>> {
-    let entries: Vec<Option<String>> = serde_json::from_slice(body).ok()?;
-    Some(
-        entries
-            .into_iter()
-            .flatten()
-            .filter(|host| authority_url(host).is_ok())
-            .collect(),
-    )
+/// - a DNS name or IPv4 address: one or more labels of ASCII letters,
+///   digits and `-`, separated by single dots, with no empty label, no
+///   trailing dot, each label at most 63 characters and the whole at most
+///   253 characters;
+/// - an IPv6 address in brackets, in its canonical RFC 5952 text form
+///   (compared without regard to ASCII case), with no zone, that is not
+///   IPv4-mapped (`::ffff:0:0/96`), whose canonical form URL parsers write
+///   differently;
+///
+/// optionally followed by `:` and a port from 1 to 65535 in decimal digits
+/// with no leading zero, other than the default, 443, which is left out. A name whose last label is all digits, or begins
+/// with `0x` or `0X`, must be an IPv4 address in dotted-decimal form: four
+/// labels, each from 0 to 255 with no leading zero. It must also be a host with an optional port that
+/// an enclave host may be ([`authority_url`]), which refuses the spellings
+/// that URL parsing reads as an IPv4 address, such as `127.1`, so that
+/// discovery can always make the router's enclave.
+pub(crate) fn is_router_host(host: &str) -> bool {
+    one_spelling(host) && authority_url(host).is_ok()
+}
+
+/// The spelling rule of [`is_router_host`].
+fn one_spelling(host: &str) -> bool {
+    if let Some(bracketed) = host.strip_prefix('[') {
+        let Some((literal, rest)) = bracketed.split_once(']') else {
+            return false;
+        };
+        let canonical = literal.parse::<std::net::Ipv6Addr>().is_ok_and(|address| {
+            address.to_ipv4_mapped().is_none() && address.to_string().eq_ignore_ascii_case(literal)
+        });
+        return canonical && (rest.is_empty() || rest.strip_prefix(':').is_some_and(is_port));
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if is_port(port) => name,
+        Some(_) => return false,
+        None => host,
+    };
+    if name.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    // URL parsers read a name that ends in a number as an IPv4 address, in
+    // any of several spellings (`127.1`, `0x7f.0.0.1`, `127.000.0.1`), so
+    // such a name must be the one dotted-decimal spelling.
+    if let Some(last) = labels.last()
+        && (is_digits(last)
+            || last
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x")))
+    {
+        return is_dotted_decimal(&labels);
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Whether `labels` are the four octets of an IPv4 address, each from 0 to
+/// 255 in decimal digits with no leading zero.
+fn is_dotted_decimal(labels: &[&str]) -> bool {
+    labels.len() == 4
+        && labels.iter().all(|label| {
+            is_digits(label)
+                && !(label.len() > 1 && label.starts_with('0'))
+                && label.parse::<u8>().is_ok()
+        })
+}
+
+/// Whether `s` is one or more ASCII decimal digits.
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether `port` is a port from 1 to 65535 in decimal digits with no
+/// leading zero, other than 443, the default, which a router host leaves
+/// out so that it has one spelling.
+fn is_port(port: &str) -> bool {
+    port != "443"
+        && !port.is_empty()
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }

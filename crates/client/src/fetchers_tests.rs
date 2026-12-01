@@ -59,8 +59,14 @@ fn a_relay_url_joins_the_request_path_under_its_own_path() {
                 fetch::lower_hex(&nonce)
             )
         );
-        let list = RouterListRelay::new(relay).unwrap();
-        assert_eq!(list.list_url().as_str(), format!("{root}routers"));
+        let router = RouterAttestationRelay::new(relay).unwrap();
+        assert_eq!(
+            router.attestation_url(&nonce, &[]).as_str(),
+            format!(
+                "{root}router-attestation?nonce={}",
+                fetch::lower_hex(&nonce)
+            )
+        );
     }
 }
 
@@ -114,8 +120,8 @@ fn a_relay_url_that_breaks_the_proxy_url_rules_is_refused() {
                 "attestation relay URL",
             ),
             (
-                RouterListRelay::new(url).expect_err(url),
-                "router list relay URL",
+                RouterAttestationRelay::new(url).expect_err(url),
+                "router attestation relay URL",
             ),
         ] {
             assert_eq!(error.kind(), ErrorKind::Configuration, "{url:?}");
@@ -126,7 +132,7 @@ fn a_relay_url_that_breaks_the_proxy_url_rules_is_refused() {
         }
     }
     AttestationRelay::new("http://localhost:8080/tinfoil").unwrap();
-    RouterListRelay::new("http://localhost:8080/tinfoil").unwrap();
+    RouterAttestationRelay::new("http://localhost:8080/tinfoil").unwrap();
 }
 
 #[test]
@@ -254,58 +260,178 @@ async fn a_fetchers_configuration_error_is_kept_and_not_tried_again() {
     .await
 }
 
+/// What a router attestation fetcher saw: the nonce and the excluded hosts
+/// of each call.
+#[derive(Clone, Default)]
+struct RouterCalls(Arc<Mutex<Vec<RouterCall>>>);
+
+/// One call of a router attestation fetcher: the nonce and the excluded
+/// hosts.
+type RouterCall = ([u8; NONCE_SIZE], Vec<String>);
+
+impl RouterCalls {
+    /// A fetcher that records each call and offers `hosts` in order, each
+    /// with `document`, and then fails.
+    fn fetcher(
+        &self,
+        hosts: &'static [&'static str],
+        document: &'static [u8],
+    ) -> impl RouterAttestationFetcher {
+        let calls = self.clone();
+        move |nonce: [u8; NONCE_SIZE], exclude: Vec<String>| {
+            let mut calls = calls.0.lock().unwrap();
+            let next = hosts.get(calls.len()).copied();
+            calls.push((nonce, exclude));
+            async move {
+                match next {
+                    Some(host) => Ok((host.to_owned(), document.to_vec())),
+                    None => Err::<RouterAttestation, BoxError>("no router left".into()),
+                }
+            }
+        }
+    }
+
+    fn excluded(&self) -> Vec<Vec<String>> {
+        let calls = self.0.lock().unwrap();
+        calls.iter().map(|(_, exclude)| exclude.clone()).collect()
+    }
+
+    fn nonces(&self) -> Vec<[u8; NONCE_SIZE]> {
+        self.0.lock().unwrap().iter().map(|(n, _)| *n).collect()
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_router_client_fetches_the_list_and_every_document_with_the_callers_fetchers() {
+async fn a_router_client_fetches_candidates_and_documents_with_the_callers_fetchers() {
     unstuck(async {
         let calls = Calls::default();
-        let listed = Arc::new(Mutex::new(0));
-        let count = Arc::clone(&listed);
-        let list = move || {
-            *count.lock().unwrap() += 1;
-            async { Ok::<_, BoxError>(vec!["a.example".to_owned(), "b.example".to_owned()]) }
-        };
+        let routers = RouterCalls::default();
         let error = RouterHttpClient::builder()
             .transport(Transport::Ehbp {
                 proxy_url: Some("https://proxy.example/".into()),
             })
             .fetch_attestation(calls.fetcher(b"not an attestation document"))
-            .fetch_router_list(list)
+            .fetch_router_attestation(
+                routers.fetcher(&["a.example", "b.example:8443"], b"not a document"),
+            )
             .connect()
             .await
             .expect_err("no router passes");
         assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
-        assert_eq!(*listed.lock().unwrap(), 1);
-        // Discovery still runs with a proxy: each listed router once, then
-        // the fallback with its retry. Nothing is fetched directly.
+        // Discovery still runs with a proxy: each candidate's document comes
+        // from the router fetcher, and a rejected one is excluded from the
+        // next call, which has a fresh nonce. The third call fails, and the
+        // fallback's documents come from the attestation fetcher, with its
+        // retry. Nothing is fetched directly.
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            routers.excluded(),
+            [
+                none,
+                vec!["a.example".to_owned()],
+                vec!["a.example".to_owned(), "b.example:8443".to_owned()],
+            ]
+        );
+        let nonces = routers.nonces();
+        assert!(nonces[0] != nonces[1] && nonces[1] != nonces[2] && nonces[0] != nonces[2]);
         assert_eq!(
             calls.hosts(),
-            [
-                "a.example",
-                "b.example",
-                discovery::FALLBACK_ROUTER,
-                discovery::FALLBACK_ROUTER
-            ]
+            [discovery::FALLBACK_ROUTER, discovery::FALLBACK_ROUTER]
         );
     })
     .await
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failing_router_list_fetcher_is_an_empty_list() {
+async fn a_failing_router_attestation_fetcher_is_a_failed_fetch() {
     unstuck(async {
         let calls = Calls::default();
-        let list = || async { Err::<Vec<String>, BoxError>("down".into()) };
+        let routers = RouterCalls::default();
+        let (seen, observe) = seeing();
         let error = RouterHttpClient::builder()
             .fetch_attestation(calls.fetcher(b"{}"))
-            .fetch_router_list(list)
+            .fetch_router_attestation(routers.fetcher(&[], b""))
+            .on_verification_attempt(observe)
             .connect()
             .await
             .expect_err("the fallback fails too");
+        // The fetcher's error is not reported: the error is the fallback's.
         assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
+        assert!(
+            !format!("{error:?}").contains("no router left"),
+            "{error:?}"
+        );
+        assert_eq!(routers.excluded().len(), 1);
         assert_eq!(
             calls.hosts(),
             [discovery::FALLBACK_ROUTER, discovery::FALLBACK_ROUTER]
         );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(host, _)| host == discovery::FALLBACK_ROUTER)
+        );
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_router_attestation_fetcher_that_names_an_excluded_host_is_a_failed_fetch() {
+    unstuck(async {
+        let calls = Calls::default();
+        let routers = RouterCalls::default();
+        let _ = RouterHttpClient::builder()
+            .fetch_attestation(calls.fetcher(b"{}"))
+            .fetch_router_attestation(
+                routers.fetcher(&["a.example", "A.Example", "b.example"], b"{}"),
+            )
+            .connect()
+            .await
+            .expect_err("no router passes");
+        assert_eq!(routers.excluded().len(), 2);
+        assert_eq!(
+            calls.hosts(),
+            [discovery::FALLBACK_ROUTER, discovery::FALLBACK_ROUTER]
+        );
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_connect_during_a_router_fetch_drops_it_and_does_not_fall_back() {
+    unstuck(async {
+        let calls = Calls::default();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct Marks(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Marks {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let fetcher = {
+            let (started, dropped) = (Arc::clone(&started), Arc::clone(&dropped));
+            move |_: [u8; NONCE_SIZE], _: Vec<String>| {
+                let marks = Marks(Arc::clone(&dropped));
+                started.notify_one();
+                async move {
+                    let _marks = marks;
+                    std::future::pending::<Result<RouterAttestation, BoxError>>().await
+                }
+            }
+        };
+        let connect = RouterHttpClient::builder()
+            .fetch_attestation(calls.fetcher(b"{}"))
+            .fetch_router_attestation(fetcher)
+            .connect();
+        tokio::select! {
+            _ = connect => panic!("connect returned"),
+            () = started.notified() => {}
+        }
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(calls.hosts().is_empty(), "the client fell back");
     })
     .await
 }
@@ -333,53 +459,6 @@ async fn a_verification_after_the_first_uses_the_fetcher_too() {
             assert_eq!(error.kind(), ErrorKind::Attestation);
         }
         assert_eq!(calls.hosts().len(), 4);
-    })
-    .await
-}
-
-#[test]
-fn routers_are_shuffled_uniformly_and_the_callers_list_is_left_alone() {
-    let mut seen_first = std::collections::BTreeSet::new();
-    for _ in 0..200 {
-        let mut routers: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
-        discovery::shuffle(&mut routers);
-        let mut sorted = routers.clone();
-        sorted.sort();
-        assert_eq!(sorted, ["a", "b", "c", "d"]);
-        seen_first.insert(routers[0].clone());
-    }
-    assert_eq!(
-        seen_first.len(),
-        4,
-        "every router comes first some of the time"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn discovery_tries_the_routers_in_the_shuffled_order_of_a_copy() {
-    unstuck(async {
-        discovery::TEST_ORDER.set(Some(|routers: &mut [String]| routers.reverse()));
-        let calls = Calls::default();
-        let callers = Arc::new(vec![
-            "a.example".to_owned(),
-            "b.example".to_owned(),
-            "c.example".to_owned(),
-        ]);
-        let list = {
-            let callers = Arc::clone(&callers);
-            move || {
-                let callers = Arc::clone(&callers);
-                async move { Ok::<_, BoxError>(callers.to_vec()) }
-            }
-        };
-        let _ = RouterHttpClient::builder()
-            .fetch_attestation(calls.fetcher(b"{}"))
-            .fetch_router_list(list)
-            .connect()
-            .await;
-        discovery::TEST_ORDER.set(None);
-        assert_eq!(calls.hosts()[..3], ["c.example", "b.example", "a.example"]);
-        assert_eq!(*callers, ["a.example", "b.example", "c.example"]);
     })
     .await
 }
@@ -462,36 +541,120 @@ async fn a_relay_failure_is_a_network_error() {
 }
 
 #[tokio::test]
-async fn a_relayed_router_list_is_read_as_tinfoils_list() {
+async fn a_relayed_router_attestation_request_carries_the_nonce_the_exclusions_and_the_sdk_headers()
+{
+    let nonce = nonce();
     let (relay, request) = serve_once(
-        b"HTTP/1.1 200 OK\r\ncontent-length: 39\r\n\r\n[\"a.example\",null,\"https://x\",\"b:8443\"]",
+        b"HTTP/1.1 200 OK\r\nTinfoil-Router-Host: router.example:8443\r\ncontent-length: 8\r\n\r\ndocument",
     )
     .await;
-    let list = RouterListRelay::new(relay)
+    let (host, document) = RouterAttestationRelay::new(relay)
         .unwrap()
-        .fetch_router_list()
+        .fetch_router_attestation(nonce, Vec::new())
         .await
         .unwrap();
-    assert_eq!(list, ["a.example", "b:8443"]);
+    assert_eq!(
+        (host.as_str(), document.as_slice()),
+        ("router.example:8443", &b"document"[..])
+    );
     let head = request.await.unwrap().to_ascii_lowercase();
+    assert_eq!(
+        head.lines().next().unwrap(),
+        format!(
+            "get /tinfoil/router-attestation?nonce={} http/1.1",
+            fetch::lower_hex(&nonce)
+        )
+    );
+    assert!(head.contains("\r\ntinfoil-sdk: "), "{head}");
+    assert!(head.contains("\r\ntinfoil-sdk-version: "), "{head}");
+    assert!(!head.contains("authorization"), "{head}");
+
+    let (relay, request) = serve_once(
+        b"HTTP/1.1 200 OK\r\ntinfoil-router-host: c.example\r\ncontent-length: 0\r\n\r\n",
+    )
+    .await;
+    let excluded = vec!["a.example".to_owned(), "b.example:8443".to_owned()];
+    let (host, document) = RouterAttestationRelay::new(relay)
+        .unwrap()
+        .fetch_router_attestation(nonce, excluded)
+        .await
+        .unwrap();
+    assert_eq!(host, "c.example");
+    assert!(document.is_empty());
+    let head = request.await.unwrap();
     assert!(
-        head.starts_with("get /tinfoil/routers http/1.1\r\n"),
+        head.starts_with(&format!(
+            "GET /tinfoil/router-attestation?nonce={}&exclude=a.example,b.example%3A8443 HTTP/1.1\r\n",
+            fetch::lower_hex(&nonce)
+        )),
         "{head}"
     );
+}
 
+#[tokio::test]
+async fn a_relayed_router_attestation_failure_is_a_network_error() {
     for answer in [
-        &b"HTTP/1.1 200 OK\r\ncontent-length: 13\r\n\r\n{\"a\":\"b.com\"}"[..],
-        b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n[1,2]",
-        b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
-        b"HTTP/1.1 200 OK\r\ncontent-length: 99999999999\r\n\r\n",
+        &b"HTTP/1.1 503 Service Unavailable\r\nTinfoil-Router-Host: a.example\r\ncontent-length: 0\r\n\r\n"[..],
+        b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTinfoil-Router-Host: a.example\r\ncontent-length: 99999999999\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\ndocument",
+        b"HTTP/1.1 200 OK\r\nTinfoil-Router-Host: https://a.example/\r\ncontent-length: 8\r\n\r\ndocument",
+        b"HTTP/1.1 200 OK\r\nTinfoil-Router-Host: a.example\r\nTinfoil-Router-Host: b.example\r\ncontent-length: 8\r\n\r\ndocument",
     ] {
         let (relay, _) = serve_once(answer).await;
-        let relay = RouterListRelay::new(relay).unwrap();
-        let error = relay.fetch_router_list().await.expect_err("no list");
-        assert_eq!(from_fetcher(error).kind(), ErrorKind::Network);
-        // To discovery, it is an empty list.
-        assert!(router_list(Arc::new(relay)).await.is_empty());
+        let error = RouterAttestationRelay::new(relay)
+            .unwrap()
+            .fetch_router_attestation(nonce(), Vec::new())
+            .await
+            .expect_err("a failure");
+        let error = from_fetcher(error);
+        assert_eq!(error.kind(), ErrorKind::Network, "{error}");
     }
+}
+
+/// A local server that accepts one request, and reports whether the client
+/// closed the connection without waiting for an answer.
+async fn serve_never() -> (String, tokio::task::JoinHandle<bool>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 1024];
+        loop {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+    });
+    (format!("http://127.0.0.1:{port}/tinfoil"), handle)
+}
+
+#[tokio::test]
+async fn dropping_a_relay_fetch_closes_its_connection() {
+    let (url, closed) = serve_never().await;
+    let fetch = RouterAttestationRelay::new(url)
+        .unwrap()
+        .fetch_router_attestation(nonce(), Vec::new());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), fetch)
+            .await
+            .is_err()
+    );
+    let closed = tokio::time::timeout(Duration::from_secs(20), closed).await;
+    assert!(closed.expect("the connection was closed").unwrap());
+
+    let (url, closed) = serve_never().await;
+    let fetch = AttestationRelay::new(url)
+        .unwrap()
+        .fetch_attestation("enclave.example".into(), nonce());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), fetch)
+            .await
+            .is_err()
+    );
+    let closed = tokio::time::timeout(Duration::from_secs(20), closed).await;
+    assert!(closed.expect("the connection was closed").unwrap());
 }
 
 #[test]
@@ -501,9 +664,12 @@ fn the_relays_print_their_url_and_the_builders_print_no_fetcher() {
     assert!(format!("{relay:?}").contains("https://app.example/tinfoil/"));
     let builder = RouterHttpClient::builder()
         .fetch_attestation(relay)
-        .fetch_router_list(RouterListRelay::new("https://app.example/").unwrap());
+        .fetch_router_attestation(RouterAttestationRelay::new("https://app.example/").unwrap());
     let printed = format!("{builder:?}");
-    assert!(printed.contains("router_list_fetcher: true"), "{printed}");
+    assert!(
+        printed.contains("router_attestation_fetcher: true"),
+        "{printed}"
+    );
 }
 
 /// What an observer of the public options was told: the host, and for a
@@ -612,11 +778,10 @@ async fn discovery_tells_each_router_that_it_tries_with_its_own_host() {
     unstuck(async {
         let calls = Calls::default();
         let (seen, observe) = seeing();
-        let list =
-            || async { Ok::<_, BoxError>(vec!["a.example".to_owned(), "b.example".to_owned()]) };
+        let routers = RouterCalls::default();
         let _ = RouterHttpClient::builder()
             .fetch_attestation(calls.fetcher(b"{}"))
-            .fetch_router_list(list)
+            .fetch_router_attestation(routers.fetcher(&["a.example", "b.example"], b"{}"))
             .on_verification_attempt(observe)
             .connect()
             .await
@@ -627,9 +792,7 @@ async fn discovery_tells_each_router_that_it_tries_with_its_own_host() {
             .iter()
             .map(|(host, _)| host.clone())
             .collect();
-        let mut tried = hosts[..2].to_vec();
-        tried.sort();
-        assert_eq!(tried, ["a.example", "b.example"]);
+        assert_eq!(hosts[..2], ["a.example", "b.example"]);
         // The fallback, with its retry.
         assert_eq!(
             hosts[2..],
@@ -692,11 +855,10 @@ async fn the_report_of_each_router_that_discovery_tries_names_it() {
         let calls = Calls::default();
         let told = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&told);
-        let list =
-            || async { Ok::<_, BoxError>(vec!["a.example".to_owned(), "b.example".to_owned()]) };
+        let routers = RouterCalls::default();
         let _ = RouterHttpClient::builder()
             .fetch_attestation(calls.fetcher(b"{}"))
-            .fetch_router_list(list)
+            .fetch_router_attestation(routers.fetcher(&["a.example", "b.example"], b"{}"))
             .on_verification_attempt(move |host, outcome| {
                 let report = rejected_report(outcome.expect_err("rejected")).expect("a report");
                 log.lock()

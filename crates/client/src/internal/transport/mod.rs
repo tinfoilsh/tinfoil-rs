@@ -23,7 +23,7 @@ use reqwest::{Request, Response};
 use crate::error::{Error, ErrorKind};
 use crate::internal::BoxFuture;
 use crate::internal::enclave::{Enclave, Evidence, fresh_at, freshness_expired};
-use crate::verifier::VerificationReport;
+use crate::verifier::{NONCE_SIZE, VerificationReport};
 
 pub(crate) mod base_url;
 pub(crate) mod cachesecret;
@@ -353,6 +353,33 @@ impl<V: Evidence> Transport<V> {
         } else {
             enclave.verify_once().await
         };
+        Self::from_evidence(enclave, mode, evidence)
+    }
+
+    /// Verifies `document`, the attestation document of `enclave` for
+    /// `nonce`, which the caller obtained, and returns a transport that
+    /// holds the result, as [`connect`](Self::connect) does for a document
+    /// that it fetches: the verification admits requests without another.
+    /// It makes one attempt ([`Enclave::verify_document`]), which is told
+    /// to the enclave's observer.
+    pub(crate) fn connect_with_document(
+        enclave: Enclave<V>,
+        mode: Arc<dyn Mode<V>>,
+        document: &[u8],
+        nonce: &[u8; NONCE_SIZE],
+    ) -> Result<Self, Error> {
+        let evidence = enclave.verify_document(document, nonce);
+        Self::from_evidence(enclave, mode, evidence)
+    }
+
+    /// The transport of the last attempt of [`connect`](Self::connect) or
+    /// [`connect_with_document`](Self::connect_with_document): binds `mode`
+    /// to the evidence, and tells the outcome to the enclave's observer.
+    fn from_evidence(
+        enclave: Enclave<V>,
+        mode: Arc<dyn Mode<V>>,
+        evidence: Result<V, Error>,
+    ) -> Result<Self, Error> {
         let state = match evidence
             .and_then(|evidence| new_state(mode.as_ref(), enclave.clock(), evidence))
         {

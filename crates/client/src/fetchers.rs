@@ -1,6 +1,6 @@
-//! How a client obtains attestation documents and the router list: the
-//! `fetch_attestation` and `fetch_router_list` options, and the relays that
-//! implement the relay protocol for a URL.
+//! How a client obtains attestation documents and candidate routers: the
+//! `fetch_attestation` and `fetch_router_attestation` options, and the
+//! relays that implement the relay protocol for a URL.
 
 use std::fmt;
 use std::future::Future;
@@ -26,10 +26,13 @@ pub type FetchFuture<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Sen
 /// verification fail, but it cannot make an enclave pass that would not
 /// pass otherwise.
 ///
-/// A client calls the fetcher for every verification: when it is created,
-/// whenever it verifies again after an expiry or a key rotation, and, on
-/// the router route, for each router that discovery tries and for the
-/// fallback. `host` is the enclave's host, with an optional port, and
+/// A client calls the fetcher for every verification that fetches a
+/// document: when it is created, whenever it verifies again after an
+/// expiry or a key rotation, and, on the router route, for the fallback.
+/// On the router route, the documents of the candidates that discovery
+/// tries come from the router fetch instead (see
+/// [`RouterAttestationFetcher`]). `host` is the enclave's host, with an
+/// optional port, and
 /// `nonce` is the fresh challenge that the document must answer. The
 /// client drops the returned future after 30 seconds, which is a network
 /// error that is marked as a timeout; it is not dropped when one caller
@@ -74,34 +77,104 @@ where
     }
 }
 
-/// Obtains the candidate routers for router discovery, in place of the
-/// client's fetch from `https://atc.tinfoil.sh/routers`.
+/// A candidate router that a [`RouterAttestationFetcher`] returns: the
+/// router's host, with an optional port, and the bytes of that router's
+/// attestation document for the nonce that the fetcher was given.
+pub type RouterAttestation = (String, Vec<u8>);
+
+/// Obtains a candidate router for router discovery together with that
+/// router's attestation document, in place of the client's fetch from
+/// `https://atc.tinfoil.sh/router-attestation`.
 ///
-/// The list is not trusted: it only proposes hosts, and discovery verifies
-/// each one before it uses it, tries them for at most 30 seconds in all,
-/// and falls back to `inference.tinfoil.sh` when none passes. An error
-/// counts as an empty list.
+/// Discovery calls the fetcher with a fresh challenge `nonce` for each
+/// candidate, and with the hosts that it has rejected so far in `exclude`,
+/// in the order that it rejected them. The fetcher returns the host of a
+/// router that `exclude` does not name, and the bytes of that router's
+/// document for `nonce`.
+///
+/// A router has one valid spelling, so that an excluded router cannot come
+/// back under an alias: a DNS name or IPv4 address made of labels of ASCII
+/// letters, digits and `-` separated by single dots (no empty label, no
+/// trailing dot, each label at most 63 characters, the whole at most 253),
+/// or an IPv6 address in brackets in its canonical RFC 5952 form without a
+/// zone that is not IPv4-mapped, optionally followed by `:` and a port from
+/// 1 to 65535 with no leading zero, other than the default, 443, which is
+/// left out. A name whose last label is all digits, or begins with
+/// `0x` or `0X`, must be an IPv4 address in dotted-decimal form: four
+/// labels, each from 0 to 255 with no leading zero, so that `127.1` and
+/// `0x7f.0.0.1` are refused. Nothing else is accepted, no `%` or `,` among
+/// it.
+/// Discovery verifies the
+/// document against `nonce` as the document of that host, so the fetcher
+/// only proposes a candidate: it can make verification fail, but it
+/// cannot make a router pass that would not pass otherwise. A router that
+/// fails verification is excluded from the next call. An error, a host
+/// that is not a valid spelling, a host that was excluded, compared without regard to
+/// ASCII case, or a document over 32 MiB ends discovery with the fallback,
+/// `inference.tinfoil.sh`, and is not reported. The fallback, and the
+/// chosen router whenever the client verifies it again, are verified
+/// through the client's [`AttestationFetcher`], or directly, never
+/// through this fetcher.
 ///
 /// An attestation document does not name the host that serves it, so the
-/// list source is trusted not to name a host that would relay another
-/// router's attestation: with [`Transport::Ehbp`](crate::Transport::Ehbp),
-/// such a host would receive the request headers, an API key among them,
-/// although not the sealed bodies.
+/// fetcher is trusted not to pair a host with another router's document:
+/// with [`Transport::Ehbp`](crate::Transport::Ehbp), such a host would
+/// receive the request headers, an API key among them, although not the
+/// sealed bodies. With [`Transport::Tls`](crate::Transport::Tls), it could
+/// only pass the connection through to the router that the document
+/// attests.
 ///
-/// A closure `Fn() -> F`, where `F` is a future that returns
-/// `Result<Vec<String>, BoxError>`, is a fetcher.
-pub trait RouterListFetcher: Send + Sync + 'static {
-    /// Fetches the hosts of the candidate routers.
-    fn fetch_router_list(&self) -> FetchFuture<Vec<String>>;
+/// The client drops the returned future after 30 seconds, when the
+/// caller drops the future of `connect`, or when discovery's 30 seconds
+/// run out, and then obtains no further candidate. Discovery serves only
+/// the caller that started it, so dropping `connect` returns no client and
+/// does not fall back.
+///
+/// A closure `Fn([u8; NONCE_SIZE], Vec<String>) -> F`, where `F` is a
+/// future that returns `Result<(String, Vec<u8>), BoxError>`, is a
+/// fetcher:
+///
+/// ```no_run
+/// use tinfoil::RouterHttpClient;
+///
+/// # async fn run() -> Result<(), tinfoil::Error> {
+/// let client = RouterHttpClient::builder()
+///     .fetch_router_attestation(|nonce: [u8; 32], exclude: Vec<String>| async move {
+///         // Obtain a router that `exclude` does not name, and its
+///         // document for `nonce`, by any means.
+///         # let _ = (nonce, exclude);
+///         Ok::<(String, Vec<u8>), tinfoil::verifier::BoxError>((
+///             "router.example.com".to_owned(),
+///             Vec::new(),
+///         ))
+///     })
+///     .connect()
+///     .await?;
+/// # let _ = client;
+/// # Ok(())
+/// # }
+/// ```
+pub trait RouterAttestationFetcher: Send + Sync + 'static {
+    /// Fetches a candidate router that `exclude` does not name, and its
+    /// attestation document for `nonce`.
+    fn fetch_router_attestation(
+        &self,
+        nonce: [u8; NONCE_SIZE],
+        exclude: Vec<String>,
+    ) -> FetchFuture<RouterAttestation>;
 }
 
-impl<F, Fut> RouterListFetcher for F
+impl<F, Fut> RouterAttestationFetcher for F
 where
-    F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Vec<String>, BoxError>> + Send + 'static,
+    F: Fn([u8; NONCE_SIZE], Vec<String>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<RouterAttestation, BoxError>> + Send + 'static,
 {
-    fn fetch_router_list(&self) -> FetchFuture<Vec<String>> {
-        Box::pin(self())
+    fn fetch_router_attestation(
+        &self,
+        nonce: [u8; NONCE_SIZE],
+        exclude: Vec<String>,
+    ) -> FetchFuture<RouterAttestation> {
+        Box::pin(self(nonce, exclude))
     }
 }
 
@@ -178,20 +251,32 @@ impl fmt::Debug for AttestationRelay {
     }
 }
 
-/// A [`RouterListFetcher`] that fetches the router list through a relay,
-/// such as an endpoint on the application's own origin that forwards the
-/// request to `https://atc.tinfoil.sh/routers`.
+/// A [`RouterAttestationFetcher`] that fetches candidate routers through
+/// a relay, such as an endpoint on the application's own origin that
+/// forwards each request to `https://atc.tinfoil.sh/router-attestation`
+/// with the same query, and returns the status, the body and the
+/// `Tinfoil-Router-Host` header unchanged.
 ///
-/// It sends `GET <url>/routers`, with the query parameters that a direct
-/// fetch sends, of which this client sends none, and parses the response
-/// as a direct fetch's: a JSON array of host strings of at most 32 MiB,
-/// fetched with no redirect to a URL that is not HTTPS.
+/// It sends `GET <url>/router-attestation?nonce=<nonce>&exclude=<hosts>`,
+/// where `nonce` is the challenge in lowercase hex and `hosts` are the
+/// excluded hosts, each encoded as a query value and joined by commas,
+/// with `exclude` left out when there are none. It sends the SDK identity
+/// headers that a direct fetch sends, and nothing that identifies the
+/// caller. It takes the body of a `2xx` response as the document and its
+/// `Tinfoil-Router-Host` header as the router's host, and applies the
+/// bounds of a direct fetch: 30 seconds, 32 MiB, and no redirect to a URL
+/// that is not HTTPS. A failure to fetch, an error status, a body over the
+/// limit, and a missing or repeated `Tinfoil-Router-Host` header, or one
+/// that is not a valid router host (see [`RouterAttestationFetcher`]),
+/// are each a network error, which discovery treats as a failed fetch. The
+/// relay is not trusted to make a router pass verification; see
+/// [`RouterAttestationFetcher`] for what it is trusted with.
 #[derive(Clone)]
-pub struct RouterListRelay {
+pub struct RouterAttestationRelay {
     url: Url,
 }
 
-impl RouterListRelay {
+impl RouterAttestationRelay {
     /// A relay at `url`, under the rules of [`AttestationRelay::new`].
     ///
     /// # Errors
@@ -199,7 +284,7 @@ impl RouterListRelay {
     /// As [`AttestationRelay::new`].
     pub fn new(url: impl AsRef<str>) -> Result<Self, Error> {
         Ok(Self {
-            url: base_url::validate_as(url.as_ref(), "router list relay URL")?,
+            url: base_url::validate_as(url.as_ref(), "router attestation relay URL")?,
         })
     }
 
@@ -208,25 +293,27 @@ impl RouterListRelay {
         &self.url
     }
 
-    /// Where the list is fetched.
-    pub(crate) fn list_url(&self) -> Url {
-        let mut url = self.url.clone();
-        let path = format!("{}routers", url.path());
-        url.set_path(&path);
-        url
+    /// Where a candidate is fetched for `nonce`, other than the hosts in
+    /// `exclude`.
+    pub(crate) fn attestation_url(&self, nonce: &[u8; NONCE_SIZE], exclude: &[String]) -> Url {
+        router::attestation_url(&self.url, nonce, exclude)
     }
 }
 
-impl RouterListFetcher for RouterListRelay {
-    fn fetch_router_list(&self) -> FetchFuture<Vec<String>> {
-        let target = self.list_url();
-        Box::pin(async move { Ok(router::relayed_list(target).await?) })
+impl RouterAttestationFetcher for RouterAttestationRelay {
+    fn fetch_router_attestation(
+        &self,
+        nonce: [u8; NONCE_SIZE],
+        exclude: Vec<String>,
+    ) -> FetchFuture<RouterAttestation> {
+        let target = self.attestation_url(&nonce, &exclude);
+        Box::pin(async move { Ok(router::relayed(target).await?) })
     }
 }
 
-impl fmt::Debug for RouterListRelay {
+impl fmt::Debug for RouterAttestationRelay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RouterListRelay")
+        f.debug_struct("RouterAttestationRelay")
             .field("url", &self.url.as_str())
             .finish()
     }
@@ -254,9 +341,16 @@ pub(crate) fn attestation_fetch(fetcher: Option<Arc<dyn AttestationFetcher>>) ->
     })
 }
 
-/// The hosts that `fetcher` proposes; any failure is an empty list.
-pub(crate) async fn router_list(fetcher: Arc<dyn RouterListFetcher>) -> Vec<String> {
-    fetcher.fetch_router_list().await.unwrap_or_default()
+/// The router fetch of a client: the caller's fetcher, or the fetch from
+/// Tinfoil's router endpoint. Discovery bounds each call and keeps none of
+/// its errors.
+pub(crate) fn router_attestation_fetch(
+    fetcher: Option<Arc<dyn RouterAttestationFetcher>>,
+) -> impl Fn([u8; NONCE_SIZE], Vec<String>) -> FetchFuture<RouterAttestation> {
+    move |nonce, exclude| match &fetcher {
+        Some(fetcher) => fetcher.fetch_router_attestation(nonce, exclude),
+        None => Box::pin(async move { Ok(router::from_tinfoil(nonce, exclude).await?) }),
+    }
 }
 
 /// A fetcher's error in the client's categories: this crate's error keeps

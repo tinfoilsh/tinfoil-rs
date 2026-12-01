@@ -115,14 +115,15 @@
 //!   body in which `user_cache_secret` appears more than once or with a
 //!   value that is not a string. A non-empty `user_cache_secret` string in
 //!   the body is kept.
-//! - **The router list is not trusted.** [`RouterHttpClient`] takes its
-//!   candidates from a list that is fetched over ordinary HTTPS, or from
-//!   the caller's [`RouterListFetcher`], tries them in a random order, and
-//!   verifies each router like any other enclave before it uses it. A
-//!   wrong list can only cause attempts that fail, within the fixed time
-//!   that discovery may take, except that the list source is trusted not
-//!   to name a host that relays another router's attestation (see
-//!   [`RouterListFetcher`]).
+//! - **The router source is not trusted to make a router pass.**
+//!   [`RouterHttpClient`] takes each candidate router, together with its
+//!   attestation document, from Tinfoil's router endpoint over ordinary
+//!   HTTPS, or from the caller's [`RouterAttestationFetcher`], and
+//!   verifies the document like any other enclave's before it uses the
+//!   router. A wrong answer can only cause attempts that fail, within the
+//!   fixed time that discovery may take, except that the router source is
+//!   trusted not to pair a host with another router's document (see
+//!   [`RouterAttestationFetcher`]).
 //! - **Fetchers are not trusted.** A document that an
 //!   [`AttestationFetcher`] returns, such as an [`AttestationRelay`], is
 //!   verified as a directly fetched one is.
@@ -208,7 +209,8 @@ pub use attested_client::AttestedHttpClient;
 pub use enclave_client::{EnclaveHttpClient, EnclaveHttpClientBuilder};
 pub use error::{Error, ErrorKind};
 pub use fetchers::{
-    AttestationFetcher, AttestationRelay, FetchFuture, RouterListFetcher, RouterListRelay,
+    AttestationFetcher, AttestationRelay, FetchFuture, RouterAttestation, RouterAttestationFetcher,
+    RouterAttestationRelay,
 };
 #[cfg(feature = "openai")]
 pub use openai::relaxed::{

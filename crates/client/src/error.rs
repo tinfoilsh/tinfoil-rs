@@ -55,12 +55,13 @@ pub enum ErrorKind {
     /// that is not authenticated.
     Attestation,
     /// The operating system's secure random number generator failed, so
-    /// the user cache secret that a router client generates for the process
-    /// could not be made. This is not one of the three categories above: the
-    /// error belongs to the platform, and its [`source`](StdError::source)
-    /// is the `getrandom::Error` that the generator returned, unchanged. No
-    /// predictable secret is used in its place, and the failure is not
-    /// remembered: the next client that needs the secret tries again. A
+    /// the user cache secret that a router client generates for the process,
+    /// or the nonce of a candidate that router discovery fetches, could not
+    /// be made. This is not one of the three categories above: the error
+    /// belongs to the platform, and its [`source`](StdError::source) is the
+    /// `getrandom::Error` that the generator returned, unchanged. No
+    /// predictable secret or nonce is used in its place, and the failure is
+    /// not remembered: the next client that needs the secret tries again. A
     /// non-empty `user_cache_secret` option needs no generation.
     Random,
 }
