@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "tinfoil"
-version = "0.3.0-rc.4"
+version = "0.3.0-rc.5"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-openai",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "tinfoil-verifier"
-version = "0.3.0-rc.4"
+version = "0.3.0-rc.5"
 dependencies = [
  "base64 0.22.1",
  "cms",
