@@ -152,6 +152,10 @@ fn a_router_host_has_only_one_spelling() {
         "[2001:DB8::1]:443",
         "[::1]",
         "a.example:65535",
+        "0.0.0.0",
+        "255.255.255.255",
+        "1x.example",
+        "a.0b",
         at_limit.as_str(),
         label.as_str(),
     ] {
@@ -188,8 +192,17 @@ fn a_router_host_has_only_one_spelling() {
         "a.example:+443",
         "a:b:c",
         "b\u{fc}cher.example",
-        // Read as an IPv4 address by URL parsing.
+        // Names that URL parsing reads as an IPv4 address, or that end in
+        // a number without being one.
         "127.1",
+        "127.000.0.1",
+        "256.0.0.1",
+        "1.2.3.4.5",
+        "0x7f.0.0.1",
+        "a.0x7f",
+        "a.0X7F",
+        "a.123",
+        "01.2.3.4",
         long_label.as_str(),
         long_name.as_str(),
     ] {

@@ -276,7 +276,9 @@ fn router_host(headers: &HeaderMap) -> Result<String, Error> {
 ///   (compared without regard to ASCII case), with no zone;
 ///
 /// optionally followed by `:` and a port from 1 to 65535 in decimal digits
-/// with no leading zero. It must also be a host with an optional port that
+/// with no leading zero. A name whose last label is all digits, or begins
+/// with `0x` or `0X`, must be an IPv4 address in dotted-decimal form: four
+/// labels, each from 0 to 255 with no leading zero. It must also be a host with an optional port that
 /// an enclave host may be ([`authority_url`]), which refuses the spellings
 /// that URL parsing reads as an IPv4 address, such as `127.1`, so that
 /// discovery can always make the router's enclave.
@@ -300,14 +302,44 @@ fn one_spelling(host: &str) -> bool {
         Some(_) => return false,
         None => host,
     };
-    name.len() <= 253
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    if name.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    // URL parsers read a name that ends in a number as an IPv4 address, in
+    // any of several spellings (`127.1`, `0x7f.0.0.1`, `127.000.0.1`), so
+    // such a name must be the one dotted-decimal spelling.
+    if let Some(last) = labels.last()
+        && (is_digits(last)
+            || last
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x")))
+    {
+        return is_dotted_decimal(&labels);
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Whether `labels` are the four octets of an IPv4 address, each from 0 to
+/// 255 in decimal digits with no leading zero.
+fn is_dotted_decimal(labels: &[&str]) -> bool {
+    labels.len() == 4
+        && labels.iter().all(|label| {
+            is_digits(label)
+                && !(label.len() > 1 && label.starts_with('0'))
+                && label.parse::<u8>().is_ok()
         })
+}
+
+/// Whether `s` is one or more ASCII decimal digits.
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether `port` is a port from 1 to 65535 in decimal digits with no

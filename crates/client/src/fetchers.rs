@@ -98,8 +98,11 @@ pub type RouterAttestation = (String, Vec<u8>);
 /// trailing dot, each label at most 63 characters, the whole at most 253),
 /// or an IPv6 address in brackets in its canonical RFC 5952 form without a
 /// zone, optionally followed by `:` and a port from 1 to 65535 with no
-/// leading zero. Nothing else is accepted, no `%` or `,` among it, nor a
-/// spelling that URL parsing reads as an IPv4 address, such as `127.1`.
+/// leading zero. A name whose last label is all digits, or begins with
+/// `0x` or `0X`, must be an IPv4 address in dotted-decimal form: four
+/// labels, each from 0 to 255 with no leading zero, so that `127.1` and
+/// `0x7f.0.0.1` are refused. Nothing else is accepted, no `%` or `,` among
+/// it.
 /// Discovery verifies the
 /// document against `nonce` as the document of that host, so the fetcher
 /// only proposes a candidate: it can make verification fail, but it
