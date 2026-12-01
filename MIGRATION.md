@@ -426,10 +426,18 @@ relay URL; the relay forwards
 `GET {url}/router-attestation?nonce={hex}[&exclude={hosts}]` to
 `https://atc.tinfoil.sh/router-attestation` with the same query, and returns
 the status, the body and the `Tinfoil-Router-Host` header unchanged. A
-closure fetcher takes `(nonce, exclude)` and returns a `RouterAttestation`,
-the host of a router that `exclude` does not name and its document for
-`nonce`, instead of a list of hosts. A router host must have one spelling:
-any other is a failed fetch, which ends discovery with the fallback.
+custom fetcher implements `RouterAttestationFetcher` in place of
+`RouterListFetcher`; an async closure of `(nonce, exclude)` does. It returns a
+`RouterAttestation`, the host of a router that `exclude` does not name and its
+document for `nonce`, instead of a list of hosts.
+
+A router host, from the header or from a fetcher, must have one spelling: a
+DNS name or dotted-decimal IPv4 address, or an IPv6 address in brackets in
+its canonical form, with no zone and not IPv4-mapped, followed by a port only
+when the port is not 443. `router.example:443` is refused, and so is any
+other spelling; such a host is a failed fetch, which ends discovery with the
+fallback. The README's section on reaching only your own origin gives the
+full rule.
 
 ### Requests
 
