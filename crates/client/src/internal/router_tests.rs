@@ -94,7 +94,7 @@ fn the_router_is_the_one_host_that_the_response_header_names() {
     for host in [
         "router.example",
         "Router.Example:8443",
-        "[::1]:443",
+        "[::1]:8443",
         "127.0.0.1",
         "xn--bcher-kva.example",
     ] {
@@ -147,9 +147,11 @@ fn a_router_host_has_only_one_spelling() {
         "router.example:8443",
         "a",
         "192.0.2.1",
-        "192.0.2.1:443",
+        "192.0.2.1:8443",
+        "a.example:444",
+        "a.example:4430",
         "[2001:db8::1]",
-        "[2001:DB8::1]:443",
+        "[2001:DB8::1]:8443",
         "[::1]",
         "a.example:65535",
         "0.0.0.0",
@@ -190,6 +192,14 @@ fn a_router_host_has_only_one_spelling() {
         "a.example:0443",
         "a.example:65536",
         "a.example:+443",
+        // The default port is left out.
+        "a.example:443",
+        "[::1]:443",
+        "192.0.2.1:443",
+        // IPv4-mapped IPv6, in any form.
+        "[::ffff:192.0.2.1]",
+        "[::ffff:c000:201]",
+        "[::FFFF:192.0.2.1]:8443",
         "a:b:c",
         "b\u{fc}cher.example",
         // Names that URL parsing reads as an IPv4 address, or that end in

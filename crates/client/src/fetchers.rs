@@ -97,8 +97,9 @@ pub type RouterAttestation = (String, Vec<u8>);
 /// letters, digits and `-` separated by single dots (no empty label, no
 /// trailing dot, each label at most 63 characters, the whole at most 253),
 /// or an IPv6 address in brackets in its canonical RFC 5952 form without a
-/// zone, optionally followed by `:` and a port from 1 to 65535 with no
-/// leading zero. A name whose last label is all digits, or begins with
+/// zone that is not IPv4-mapped, optionally followed by `:` and a port from
+/// 1 to 65535 with no leading zero, other than the default, 443, which is
+/// left out. A name whose last label is all digits, or begins with
 /// `0x` or `0X`, must be an IPv4 address in dotted-decimal form: four
 /// labels, each from 0 to 255 with no leading zero, so that `127.1` and
 /// `0x7f.0.0.1` are refused. Nothing else is accepted, no `%` or `,` among

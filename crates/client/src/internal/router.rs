@@ -273,10 +273,12 @@ fn router_host(headers: &HeaderMap) -> Result<String, Error> {
 ///   trailing dot, each label at most 63 characters and the whole at most
 ///   253 characters;
 /// - an IPv6 address in brackets, in its canonical RFC 5952 text form
-///   (compared without regard to ASCII case), with no zone;
+///   (compared without regard to ASCII case), with no zone, that is not
+///   IPv4-mapped (`::ffff:0:0/96`), whose canonical form URL parsers write
+///   differently;
 ///
 /// optionally followed by `:` and a port from 1 to 65535 in decimal digits
-/// with no leading zero. A name whose last label is all digits, or begins
+/// with no leading zero, other than the default, 443, which is left out. A name whose last label is all digits, or begins
 /// with `0x` or `0X`, must be an IPv4 address in dotted-decimal form: four
 /// labels, each from 0 to 255 with no leading zero. It must also be a host with an optional port that
 /// an enclave host may be ([`authority_url`]), which refuses the spellings
@@ -292,9 +294,9 @@ fn one_spelling(host: &str) -> bool {
         let Some((literal, rest)) = bracketed.split_once(']') else {
             return false;
         };
-        let canonical = literal
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|address| address.to_string().eq_ignore_ascii_case(literal));
+        let canonical = literal.parse::<std::net::Ipv6Addr>().is_ok_and(|address| {
+            address.to_ipv4_mapped().is_none() && address.to_string().eq_ignore_ascii_case(literal)
+        });
         return canonical && (rest.is_empty() || rest.strip_prefix(':').is_some_and(is_port));
     }
     let name = match host.rsplit_once(':') {
@@ -343,9 +345,11 @@ fn is_digits(s: &str) -> bool {
 }
 
 /// Whether `port` is a port from 1 to 65535 in decimal digits with no
-/// leading zero.
+/// leading zero, other than 443, the default, which a router host leaves
+/// out so that it has one spelling.
 fn is_port(port: &str) -> bool {
-    !port.is_empty()
+    port != "443"
+        && !port.is_empty()
         && !port.starts_with('0')
         && port.bytes().all(|b| b.is_ascii_digit())
         && port.parse::<u16>().is_ok()
