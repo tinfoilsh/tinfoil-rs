@@ -331,6 +331,14 @@ async fn the_attested_key_does_not_excuse_a_certificate_that_fails_the_standard_
 }
 
 #[tokio::test]
+async fn a_connection_agrees_on_the_post_quantum_hybrid_key_exchange() {
+    let server = serve(&LEAF_A, &KEY_A, ok()).await;
+    let response = bound_to(&LEAF_A).send(get(&server, "/")).await.unwrap();
+    response.body().await.unwrap();
+    assert_eq!(server.groups(), [Some(rustls::NamedGroup::X25519MLKEM768)]);
+}
+
+#[tokio::test]
 async fn a_server_that_speaks_tls_1_2_only_is_pinned_like_any_other() {
     // The server holds key A and offers nothing later than TLS 1.2.
     let server = serve_on(Protocols::BothOverTls12, &LEAF_A, &KEY_A, ok()).await;
