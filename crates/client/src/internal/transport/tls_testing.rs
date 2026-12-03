@@ -282,6 +282,8 @@ pub(crate) struct Server {
     handshakes: Mutex<Vec<(Option<HandshakeKind>, Option<String>)>>,
     /// The TLS version of each completed handshake.
     versions: Mutex<Vec<Option<rustls::ProtocolVersion>>>,
+    /// The key exchange group of each completed handshake.
+    groups: Mutex<Vec<Option<rustls::NamedGroup>>>,
     seen: Mutex<Vec<Seen>>,
     /// Connections that have ended, whether they were served or their
     /// handshake failed.
@@ -304,6 +306,9 @@ impl Server {
     pub(crate) fn versions(&self) -> Vec<Option<rustls::ProtocolVersion>> {
         self.versions.lock().unwrap().clone()
     }
+    pub(crate) fn groups(&self) -> Vec<Option<rustls::NamedGroup>> {
+        self.groups.lock().unwrap().clone()
+    }
     pub(crate) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
@@ -324,7 +329,7 @@ pub(crate) async fn serve(
     protocols: Protocols,
     handler: Handler,
 ) -> Arc<Server> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let versions: &[&rustls::SupportedProtocolVersion] = match protocols {
         Protocols::BothOverTls12 => &[&rustls::version::TLS12],
         Protocols::Both | Protocols::Http1Only => rustls::DEFAULT_VERSIONS,
@@ -388,6 +393,11 @@ pub(crate) async fn serve(
                         .lock()
                         .unwrap()
                         .push(session.protocol_version());
+                    state.groups.lock().unwrap().push(
+                        session
+                            .negotiated_key_exchange_group()
+                            .map(|group| group.name()),
+                    );
                     state.handshakes.lock().unwrap().push((
                         session.handshake_kind(),
                         session

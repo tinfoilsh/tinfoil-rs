@@ -23,10 +23,11 @@ jobs:
       matrix:
         # ubuntu-latest = x86_64-unknown-linux-gnu
         # macos-latest = aarch64-apple-darwin (Apple Silicon)
-        # windows-latest = x86_64-pc-windows-msvc — the platform that
-        # caught the aws-lc-rs / __builtin_bswap link regression
-        # downstream (see #21). Without this matrix entry the bug
-        # reaches consumers before any test here notices.
+        # windows-latest = x86_64-pc-windows-msvc — the platform where
+        # aws-lc-sys 0.36 failed to link (__builtin_bswap, see #21), which
+        # put the crate on ring until aws-lc-rs #1086 fixed it. Without
+        # this matrix entry such a bug reaches consumers before any test
+        # here notices.
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

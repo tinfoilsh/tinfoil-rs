@@ -388,7 +388,7 @@ Every call of an enabled family goes through the attested client. async-openai's
 
 - Linux, macOS and Windows (MSVC), each tested in CI.
 - The minimum supported Rust version is **1.88**.
-- TLS is [rustls](https://github.com/rustls/rustls) with the `ring` provider. The SDK needs no OpenSSL and no C toolchain beyond what `ring` needs, and it links on Windows MSVC.
+- TLS is [rustls](https://github.com/rustls/rustls) with the `aws-lc-rs` provider, which offers the X25519MLKEM768 post-quantum hybrid key exchange first. The SDK needs no OpenSSL. Building it needs a C compiler; CMake and NASM are used when present and not required.
 - Root certificates are compiled in. The operating system's trust store is not read.
 - HTTP/2 is negotiated when the server offers it.
 - WebAssembly targets are not supported.

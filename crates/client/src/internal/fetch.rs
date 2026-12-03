@@ -115,7 +115,7 @@ pub(crate) fn relay_client_for(url: &Url) -> Result<Client, Error> {
 /// and candidate routers with their documents.
 ///
 /// - Certificates are checked in the standard way against the root
-///   certificates that are compiled in, on the `ring` provider. The
+///   certificates that are compiled in, on the `aws-lc-rs` provider. The
 ///   operating system's trust store and `SSL_CERT_FILE` are not read, so
 ///   the result does not depend on the machine.
 /// - Only `https://` URLs are requested.
@@ -234,7 +234,7 @@ fn client_builder(https_only: bool) -> Result<ClientBuilder, Error> {
 
 /// A client builder with the certificate checks that every client of this
 /// crate starts from: the standard checks against the root certificates
-/// that are compiled in, on the `ring` provider. Its connections offer the
+/// that are compiled in, on the `aws-lc-rs` provider. Its connections offer the
 /// protocols of [`alpn_protocols`].
 pub(crate) fn tls_builder() -> Result<ClientBuilder, Error> {
     tls_builder_with(compiled_in_roots())
@@ -243,7 +243,7 @@ pub(crate) fn tls_builder() -> Result<ClientBuilder, Error> {
 /// [`tls_builder`] with `roots` as the root certificates. Only tests pass
 /// other roots than the compiled-in ones.
 pub(crate) fn tls_builder_with(roots: rustls::RootCertStore) -> Result<ClientBuilder, Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| Error::wrap(ErrorKind::Configuration, error))?

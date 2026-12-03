@@ -28,7 +28,7 @@ use crate::internal::transport::{Failure, Mode, RoundTrip};
 ///   request is a configuration error before any I/O. A `Host` header set
 ///   by the caller is refused the same way.
 /// - **Binding.** [`bind`](Mode::bind) builds one `reqwest::Client` for the
-///   fingerprint, with a TLS configuration of its own on the `ring`
+///   fingerprint, with a TLS configuration of its own on the `aws-lc-rs`
 ///   provider (TLS 1.2 and 1.3), handed to `reqwest` as a preconfigured
 ///   TLS stack so that connections are pooled as usual. A connection
 ///   offers HTTP/2 and HTTP/1.1; over HTTP/2 the requests of a binding
@@ -136,9 +136,10 @@ impl<V: Evidence> Mode<V> for TlsMode {
     }
 }
 
-/// The `ring` provider, the only one that the crate is built with.
+/// The `aws-lc-rs` provider, the only one that the crate is built with. It
+/// offers the X25519MLKEM768 hybrid key exchange first.
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// The clients of one binding. Every connection of either is pinned to the
@@ -267,7 +268,7 @@ impl StdError for KeyMismatch {}
 ///    fingerprint that is not such a digest matches nothing.
 ///
 /// A mismatch fails the handshake. The signatures of the handshake are
-/// checked by the standard verifier with the `ring` provider's algorithms.
+/// checked by the standard verifier with the `aws-lc-rs` provider's algorithms.
 #[derive(Debug)]
 pub(crate) struct PinnedServerVerifier {
     /// The attested fingerprint.
