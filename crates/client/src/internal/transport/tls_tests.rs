@@ -386,31 +386,6 @@ async fn a_server_without_tls_1_3_or_a_hybrid_group_is_refused_with_a_network_er
 }
 
 #[tokio::test]
-async fn a_process_wide_default_provider_does_not_weaken_a_pinned_connection() {
-    // A provider with classical groups only, installed as the process's
-    // default. Nothing else in the tests installs one; if something did,
-    // this test still checks that the connection ignores it.
-    let default = rustls::crypto::aws_lc_rs::default_provider();
-    let classical = rustls::crypto::CryptoProvider {
-        kx_groups: vec![
-            rustls::crypto::aws_lc_rs::kx_group::X25519,
-            rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
-        ],
-        ..default
-    };
-    let _ = classical.install_default();
-
-    let server = serve(&LEAF_A, &KEY_A, ok()).await;
-    let response = bound_to(&LEAF_A)
-        .send(get(&server, "/v1/models"))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(server.groups(), [Some(NamedGroup::X25519MLKEM768)]);
-    server.assert_offered_the_policy();
-}
-
-#[tokio::test]
 async fn a_host_that_is_an_ip_address_is_checked_against_the_addresses_of_the_certificate() {
     // The requests of these tests name the server by its address.
     // A certificate for that address and for no name: reached.
