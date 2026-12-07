@@ -105,8 +105,10 @@ http-body-util = "0.1"
 # job of test.yml checks the link.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 # Prebuilt NASM objects, so that a Windows x86_64 build does not need NASM
-# installed. Builds that have NASM still use it.
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# installed. Builds that have NASM still use it. 1.16.3 is the first release
+# that requires aws-lc-sys 0.40, which carries the Windows MSVC link fix
+# (aws-lc-rs #1086).
+aws-lc-rs = { version = "1.16.3", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # The parser that validated a server's chain also yields the public key that
 # the pin is compared with. 0.103.16 distrusts the compromised eMudhra
 # intermediates.
