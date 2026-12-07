@@ -618,7 +618,7 @@ mod tests {
             // The production fetch. Its roots do not hold the tests'
             // authority, but the handshake fails before any certificate.
             let host = format!("127.0.0.1:{}", server.port);
-            let error = document_through(&host, &[0; NONCE_SIZE], None)
+            let error = document_through(&host, &crate::verifier::random_nonce().unwrap(), None)
                 .await
                 .expect_err("a refused server");
             assert_eq!(error.kind(), ErrorKind::Network, "{protocols:?}");

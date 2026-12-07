@@ -1227,7 +1227,7 @@ mod tls_policy {
 
     fn endpoint_url(server: &Server) -> Url {
         let base = Url::parse(&format!("https://127.0.0.1:{}/", server.port)).unwrap();
-        attestation_url(&base, &[0; NONCE_SIZE], &[])
+        attestation_url(&base, &crate::verifier::random_nonce().unwrap(), &[])
     }
 
     #[tokio::test]
