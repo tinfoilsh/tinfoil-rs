@@ -115,7 +115,8 @@ pub(crate) fn relay_client_for(url: &Url) -> Result<Client, Error> {
 /// and candidate routers with their documents.
 ///
 /// - Certificates are checked in the standard way against the root
-///   certificates that are compiled in, on the `aws-lc-rs` provider. The
+///   certificates that are compiled in, under the TLS policy of
+///   [`tls_config`]. The
 ///   operating system's trust store and `SSL_CERT_FILE` are not read, so
 ///   the result does not depend on the machine.
 /// - Only `https://` URLs are requested.
@@ -234,8 +235,8 @@ fn client_builder(https_only: bool) -> Result<ClientBuilder, Error> {
 
 /// A client builder with the certificate checks that every client of this
 /// crate starts from: the standard checks against the root certificates
-/// that are compiled in, on the `aws-lc-rs` provider. Its connections offer the
-/// protocols of [`alpn_protocols`].
+/// that are compiled in, under the TLS policy of [`tls_config`]. Its
+/// connections offer the protocols of [`alpn_protocols`].
 pub(crate) fn tls_builder() -> Result<ClientBuilder, Error> {
     tls_builder_with(compiled_in_roots())
 }
@@ -243,14 +244,55 @@ pub(crate) fn tls_builder() -> Result<ClientBuilder, Error> {
 /// [`tls_builder`] with `roots` as the root certificates. Only tests pass
 /// other roots than the compiled-in ones.
 pub(crate) fn tls_builder_with(roots: rustls::RootCertStore) -> Result<ClientBuilder, Error> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| Error::wrap(ErrorKind::Configuration, error))?
+    let mut tls = tls_config()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = alpn_protocols();
     Ok(Client::builder().tls_backend_preconfigured(tls))
+}
+
+/// The start of every TLS client configuration of this crate, which sets
+/// its TLS policy:
+///
+/// - TLS 1.3 only. TLS 1.2 and earlier versions are neither offered nor
+///   accepted.
+/// - The key exchange groups of [`KX_GROUPS`] only, all of them hybrid
+///   post-quantum groups. A server that accepts none of them fails the
+///   handshake rather than fall back to a classical group.
+/// - The provider's TLS 1.3 cipher suites.
+///
+/// The provider is aws-lc-rs, given to each configuration. Nothing is
+/// installed as the process's default provider, and nothing that the
+/// process installs there changes these connections.
+pub(crate) fn tls_config()
+-> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, Error> {
+    rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| Error::wrap(ErrorKind::Configuration, error))
+}
+
+/// The key exchange groups that every TLS connection of this crate offers,
+/// in order of preference. Both are hybrids of a classical group with
+/// ML-KEM; the provider has no `SecP384r1MLKEM1024`.
+pub(crate) const KX_GROUPS: [&dyn rustls::crypto::SupportedKxGroup; 2] = [
+    rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
+];
+
+/// The aws-lc-rs provider, limited to its TLS 1.3 cipher suites and to the
+/// key exchange groups of [`KX_GROUPS`]: the provider of [`tls_config`],
+/// and of the certificate verifier that the TLS transport mode installs.
+pub(crate) fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: provider
+            .cipher_suites
+            .into_iter()
+            .filter(|suite| matches!(suite, rustls::SupportedCipherSuite::Tls13(_)))
+            .collect(),
+        kx_groups: KX_GROUPS.to_vec(),
+        ..provider
+    })
 }
 
 /// The protocols that every TLS connection of this crate offers, in order
@@ -536,6 +578,61 @@ mod tests {
             .expect_err("an untrusted server");
         assert_eq!(error.kind(), ErrorKind::Network);
         assert_eq!(server.offered(), [["h2", "http/1.1"]]);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_is_tls_1_3_with_x25519mlkem768() {
+        use crate::internal::transport::tls::testing::made::{KEY_A, LEAF_A};
+        use crate::internal::transport::tls::testing::{Handler, Protocols, full, roots, serve};
+
+        let handler: Handler = Arc::new(|_| Box::pin(async { hyper::Response::new(full("{}")) }));
+        let server = serve(&LEAF_A, &KEY_A, Protocols::Both, handler).await;
+        let url = Url::parse(&format!("https://127.0.0.1:{}/", server.port)).expect("url");
+        // The configuration of every client for unattested material, with
+        // the tests' authority in place of the compiled-in roots.
+        let client = tls_builder_with(roots())
+            .expect("builder")
+            .no_proxy()
+            .build()
+            .expect("client");
+        let body = get_bounded(&client, url, 1024, Duration::from_secs(10), "document")
+            .await
+            .expect("a document");
+        assert_eq!(body, b"{}");
+        assert_eq!(server.versions(), [Some(rustls::ProtocolVersion::TLSv1_3)]);
+        assert_eq!(server.groups(), [Some(rustls::NamedGroup::X25519MLKEM768)]);
+        server.assert_offered_the_policy();
+    }
+
+    #[tokio::test]
+    async fn a_document_from_a_server_without_tls_1_3_or_a_hybrid_group_is_a_network_error() {
+        use crate::internal::transport::tls::testing::made::{KEY_A, LEAF_A};
+        use crate::internal::transport::tls::testing::{
+            Handler, Protocols, full, refused_in_negotiation, serve,
+        };
+
+        for protocols in [Protocols::BothOverTls12, Protocols::BothWithClassicalGroups] {
+            let handler: Handler =
+                Arc::new(|_| Box::pin(async { hyper::Response::new(full("{}")) }));
+            let server = serve(&LEAF_A, &KEY_A, protocols, handler).await;
+            // The production fetch. Its roots do not hold the tests'
+            // authority, but the handshake fails before any certificate.
+            let host = format!("127.0.0.1:{}", server.port);
+            let error = document_through(&host, &[0; NONCE_SIZE], None)
+                .await
+                .expect_err("a refused server");
+            assert_eq!(error.kind(), ErrorKind::Network, "{protocols:?}");
+            assert!(refused_in_negotiation(&error), "{protocols:?}: {error:?}");
+            assert!(server.seen().is_empty(), "{protocols:?}");
+            server.assert_offered_the_policy();
+
+            // A relay's fetch, the same.
+            let url = Url::parse(&format!("https://{host}/relay?nonce=00")).expect("url");
+            let error = relayed(url).await.expect_err("a refused relay");
+            assert_eq!(error.kind(), ErrorKind::Network, "{protocols:?}");
+            assert!(refused_in_negotiation(&error), "{protocols:?}: {error:?}");
+            assert!(server.seen().is_empty(), "{protocols:?}");
+        }
     }
 
     #[test]

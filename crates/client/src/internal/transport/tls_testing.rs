@@ -1,6 +1,10 @@
 //! What the tests of the transport modes share when they need a local TLS
 //! server: certificates made when the tests run, and a server that speaks
 //! HTTP/2 and HTTP/1.1 and records what it saw.
+//!
+//! The server is on the aws-lc-rs provider, with the hybrid post-quantum
+//! key exchange groups of the clients, unless the test asks for a server
+//! that the clients' TLS policy refuses.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,8 +16,9 @@ use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
+use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{HandshakeKind, RootCertStore, ServerConfig};
+use rustls::{CipherSuite, HandshakeKind, NamedGroup, RootCertStore, ServerConfig};
 use tokio::net::TcpListener;
 use tokio_rustls::LazyConfigAcceptor;
 
@@ -260,12 +265,51 @@ pub(crate) type Handler =
 /// The protocols that the local server accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Protocols {
-    /// HTTP/2 and HTTP/1.1, HTTP/2 preferred.
+    /// HTTP/2 and HTTP/1.1, HTTP/2 preferred, over TLS 1.3 or 1.2 with the
+    /// hybrid key exchange groups `X25519MLKEM768` and
+    /// `SecP256r1MLKEM768`.
     Both,
-    /// HTTP/1.1 only.
+    /// HTTP/1.1 only, over TLS as for [`Both`](Protocols::Both).
     Http1Only,
-    /// HTTP/2 and HTTP/1.1, over TLS 1.2 and no later version.
+    /// HTTP/2 and HTTP/1.1, over TLS 1.2 and no later version, with the
+    /// provider's default groups: a server that the clients refuse.
     BothOverTls12,
+    /// HTTP/2 and HTTP/1.1, over TLS 1.3 with the classical groups
+    /// `X25519` and `secp256r1` only: a server that the clients refuse.
+    BothWithClassicalGroups,
+    /// HTTP/2 and HTTP/1.1, over TLS 1.3 with `SecP256r1MLKEM768` only:
+    /// the clients' second choice, which they reach after the server asks
+    /// for it.
+    BothWithSecp256r1Mlkem768,
+}
+
+/// The key exchange groups of the clients, in their order.
+pub(crate) const HYBRID_GROUPS: [NamedGroup; 2] =
+    [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768];
+
+/// The TLS error that `error` is or holds somewhere in its chain of
+/// sources, I/O errors opened.
+pub(crate) fn tls_error_in(error: &(dyn std::error::Error + 'static)) -> Option<rustls::Error> {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if let Some(tls) = super::tls_error(error) {
+            return Some(tls.clone());
+        }
+        next = error.source();
+    }
+    None
+}
+
+/// Whether `error` is a handshake that failed because the server accepts
+/// neither TLS 1.3 nor any of the offered groups: the alert that a
+/// `rustls` server sends then.
+pub(crate) fn refused_in_negotiation(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        tls_error_in(error),
+        Some(rustls::Error::AlertReceived(
+            rustls::AlertDescription::ProtocolVersion | rustls::AlertDescription::HandshakeFailure
+        ))
+    )
 }
 
 /// A local TLS server and what it saw.
@@ -280,6 +324,11 @@ pub(crate) struct Server {
     /// The kind of each completed handshake and the protocol that it
     /// settled on.
     handshakes: Mutex<Vec<(Option<HandshakeKind>, Option<String>)>>,
+    /// The key exchange groups that each client offered, one entry for
+    /// each connection that got as far as a TLS hello.
+    offered_groups: Mutex<Vec<Vec<NamedGroup>>>,
+    /// The cipher suites that each client offered, likewise.
+    offered_suites: Mutex<Vec<Vec<CipherSuite>>>,
     /// The TLS version of each completed handshake.
     versions: Mutex<Vec<Option<rustls::ProtocolVersion>>>,
     /// The key exchange group of each completed handshake.
@@ -303,11 +352,36 @@ impl Server {
     pub(crate) fn handshakes(&self) -> Vec<(Option<HandshakeKind>, Option<String>)> {
         self.handshakes.lock().unwrap().clone()
     }
+    pub(crate) fn offered_groups(&self) -> Vec<Vec<NamedGroup>> {
+        self.offered_groups.lock().unwrap().clone()
+    }
+    pub(crate) fn offered_suites(&self) -> Vec<Vec<CipherSuite>> {
+        self.offered_suites.lock().unwrap().clone()
+    }
     pub(crate) fn versions(&self) -> Vec<Option<rustls::ProtocolVersion>> {
         self.versions.lock().unwrap().clone()
     }
     pub(crate) fn groups(&self) -> Vec<Option<rustls::NamedGroup>> {
         self.groups.lock().unwrap().clone()
+    }
+    /// Asserts that every client hello offered the clients' TLS policy:
+    /// the hybrid groups in their order and nothing else, and TLS 1.3
+    /// cipher suites only.
+    pub(crate) fn assert_offered_the_policy(&self) {
+        let groups = self.offered_groups();
+        assert!(!groups.is_empty(), "no client hello");
+        for offered in groups {
+            assert_eq!(offered, HYBRID_GROUPS);
+        }
+        for offered in self.offered_suites() {
+            assert!(!offered.is_empty());
+            assert!(
+                offered
+                    .iter()
+                    .all(|suite| format!("{suite:?}").starts_with("TLS13_")),
+                "{offered:?}"
+            );
+        }
     }
     pub(crate) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
@@ -329,9 +403,24 @@ pub(crate) async fn serve(
     protocols: Protocols,
     handler: Handler,
 ) -> Arc<Server> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let default = rustls::crypto::aws_lc_rs::default_provider();
+    let kx_groups = match protocols {
+        Protocols::Both | Protocols::Http1Only => {
+            vec![kx_group::X25519MLKEM768, kx_group::SECP256R1MLKEM768]
+        }
+        Protocols::BothOverTls12 => default.kx_groups.clone(),
+        Protocols::BothWithClassicalGroups => vec![kx_group::X25519, kx_group::SECP256R1],
+        Protocols::BothWithSecp256r1Mlkem768 => vec![kx_group::SECP256R1MLKEM768],
+    };
+    let provider = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups,
+        ..default
+    });
     let versions: &[&rustls::SupportedProtocolVersion] = match protocols {
         Protocols::BothOverTls12 => &[&rustls::version::TLS12],
+        Protocols::BothWithClassicalGroups | Protocols::BothWithSecp256r1Mlkem768 => {
+            &[&rustls::version::TLS13]
+        }
         Protocols::Both | Protocols::Http1Only => rustls::DEFAULT_VERSIONS,
     };
     let mut config = ServerConfig::builder_with_provider(provider)
@@ -344,8 +433,8 @@ pub(crate) async fn serve(
         )
         .unwrap();
     config.alpn_protocols = match protocols {
-        Protocols::Both | Protocols::BothOverTls12 => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         Protocols::Http1Only => vec![b"http/1.1".to_vec()],
+        _ => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
     };
     let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -384,6 +473,17 @@ pub(crate) async fn serve(
                         })
                         .unwrap_or_default();
                     state.offered.lock().unwrap().push(offered);
+                    let hello = start.client_hello();
+                    state
+                        .offered_groups
+                        .lock()
+                        .unwrap()
+                        .push(hello.named_groups().unwrap_or_default().to_vec());
+                    state
+                        .offered_suites
+                        .lock()
+                        .unwrap()
+                        .push(hello.cipher_suites().to_vec());
                     let Ok(stream) = start.into_stream(config).await else {
                         return;
                     };

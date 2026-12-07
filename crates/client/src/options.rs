@@ -16,6 +16,14 @@ use crate::verifier::{BoxError, Policy, VerificationReport, VerifiedFacts};
 /// The default is [`Tls`](Transport::Tls), the stronger transport. A proxy
 /// exists only inside [`Ehbp`](Transport::Ehbp), so that it cannot be
 /// combined with a pinned connection.
+///
+/// Under either transport, every TLS connection that the client opens,
+/// to the enclave, to a proxy or for an attestation document, offers TLS
+/// 1.3 only and the hybrid post-quantum key exchange groups
+/// `X25519MLKEM768` and `SecP256r1MLKEM768` only. A server that accepts
+/// neither fails the handshake with a network error, before anything is
+/// sent. The settings are the client's own: no process-wide default is
+/// read or changed.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Transport {

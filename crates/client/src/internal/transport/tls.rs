@@ -8,7 +8,6 @@ use reqwest::header::HOST;
 use reqwest::{Client, Request, Response};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, OtherError, RootCertStore,
@@ -19,7 +18,9 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, ErrorKind};
 use crate::internal::BoxFuture;
 use crate::internal::enclave::Evidence;
-use crate::internal::fetch::{alpn_protocols, compiled_in_roots, lower_hex, never_proxied, route};
+use crate::internal::fetch::{
+    alpn_protocols, compiled_in_roots, lower_hex, never_proxied, route, tls_config, tls_provider,
+};
 use crate::internal::transport::{Failure, Mode, RoundTrip};
 
 /// Pins connections to the TLS key of the current verification.
@@ -28,8 +29,9 @@ use crate::internal::transport::{Failure, Mode, RoundTrip};
 ///   request is a configuration error before any I/O. A `Host` header set
 ///   by the caller is refused the same way.
 /// - **Binding.** [`bind`](Mode::bind) builds one `reqwest::Client` for the
-///   fingerprint, with a TLS configuration of its own on the `aws-lc-rs`
-///   provider (TLS 1.2 and 1.3), handed to `reqwest` as a preconfigured
+///   fingerprint, with a TLS configuration of its own under the policy of
+///   [`tls_config`] (TLS 1.3, hybrid post-quantum key exchange groups
+///   only), handed to `reqwest` as a preconfigured
 ///   TLS stack so that connections are pooled as usual. A connection
 ///   offers HTTP/2 and HTTP/1.1; over HTTP/2 the requests of a binding
 ///   share one connection, which was checked when it was opened. Evidence without a
@@ -51,7 +53,10 @@ use crate::internal::transport::{Failure, Mode, RoundTrip};
 ///   the validity, the name or the pin) never reached the enclave's
 ///   application. It is reported as an attestation error marked
 ///   [`Failure::peer_lacks_key`], which makes the transport verify again.
-///   Every other failure is a network error.
+///   Every other failure is a network error, a handshake that fails
+///   because the server accepts neither TLS 1.3 nor any of the offered
+///   key exchange groups among them: it says nothing about the server's
+///   key, so it does not make the transport verify again.
 /// - **Retirement.** A binding owns its `reqwest::Client` and with it its
 ///   connection pool. The transport drops the binding when a newer
 ///   verification replaces it, or when its verification is invalidated by
@@ -119,9 +124,7 @@ impl<V: Evidence> Mode<V> for TlsMode {
             .tls_public_key_fp()
             .ok_or_else(|| Error::attestation("document endorses no \"tls\" key"))?;
         let verifier = PinnedServerVerifier::new(fingerprint, Arc::clone(&self.roots))?;
-        let mut tls = ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|error| Error::wrap(ErrorKind::Configuration, error))?
+        let mut tls = tls_config()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
@@ -134,12 +137,6 @@ impl<V: Evidence> Mode<V> for TlsMode {
             direct: self.client(tls, true)?,
         }))
     }
-}
-
-/// The `aws-lc-rs` provider, the only one that the crate is built with. It
-/// offers the X25519MLKEM768 hybrid key exchange first.
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// The clients of one binding. Every connection of either is pinned to the
@@ -268,7 +265,8 @@ impl StdError for KeyMismatch {}
 ///    fingerprint that is not such a digest matches nothing.
 ///
 /// A mismatch fails the handshake. The signatures of the handshake are
-/// checked by the standard verifier with the `aws-lc-rs` provider's algorithms.
+/// checked by the standard verifier with the algorithms of
+/// [`tls_provider`].
 #[derive(Debug)]
 pub(crate) struct PinnedServerVerifier {
     /// The attested fingerprint.
@@ -286,7 +284,7 @@ impl PinnedServerVerifier {
                 "the TLS transport mode requires a verified certificate fingerprint",
             ));
         }
-        let webpki = WebPkiServerVerifier::builder_with_provider(roots, provider())
+        let webpki = WebPkiServerVerifier::builder_with_provider(roots, tls_provider())
             .build()
             .map_err(|error| Error::wrap(ErrorKind::Configuration, error))?;
         Ok(Self {

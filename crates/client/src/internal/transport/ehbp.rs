@@ -75,8 +75,10 @@ const MAX_PROBLEM_BYTES: usize = 64 * 1024;
 /// - **Redirects** are not followed. A `3xx` that answers a sealed request
 ///   fails it; one that answers a request without a body is returned.
 /// - **Network.** Each binding has carrier `reqwest::Client`s of its own,
-///   with the standard certificate checks against the compiled-in roots on
-///   the `aws-lc-rs` provider; they are not pinned, since the sealing is the
+///   with the standard certificate checks against the compiled-in roots,
+///   under the TLS policy of [`tls_config`](crate::internal::fetch::tls_config)
+///   (TLS 1.3, hybrid post-quantum key exchange groups only), toward the
+///   enclave and an HTTPS proxy alike; they are not pinned, since the sealing is the
 ///   binding. Connections are pooled within a binding and closed with it,
 ///   so the first request after a new verification opens a new connection:
 ///   behind a proxy, the old one may lead to the instance whose key was

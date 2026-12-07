@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use reqwest::header::HeaderValue;
 use reqwest::{Method, Request, Response, StatusCode, Url};
-use rustls::HandshakeKind;
+use rustls::{HandshakeKind, NamedGroup};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -24,7 +24,7 @@ use crate::internal::transport::tls::testing::made::{
     LEAF_A_OTHER_ADDRESS, LEAF_A_OTHER_CA, LEAF_A_WRONG_NAME, LEAF_B,
 };
 use crate::internal::transport::tls::testing::{
-    Handler, Protocols, Seen, Server, certificate, full, roots,
+    Handler, Protocols, Seen, Server, certificate, full, refused_in_negotiation, roots,
 };
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -330,58 +330,84 @@ async fn the_attested_key_does_not_excuse_a_certificate_that_fails_the_standard_
     }
 }
 
+// The TLS version and the key exchange groups.
+
 #[tokio::test]
 async fn a_connection_agrees_on_the_post_quantum_hybrid_key_exchange() {
     let server = serve(&LEAF_A, &KEY_A, ok()).await;
-    let response = bound_to(&LEAF_A).send(get(&server, "/")).await.unwrap();
-    response.body().await.unwrap();
-    assert_eq!(server.groups(), [Some(rustls::NamedGroup::X25519MLKEM768)]);
-}
-
-#[tokio::test]
-async fn a_server_that_speaks_tls_1_2_only_is_pinned_like_any_other() {
-    // The server holds key A and offers nothing later than TLS 1.2.
-    let server = serve_on(Protocols::BothOverTls12, &LEAF_A, &KEY_A, ok()).await;
     let response = bound_to(&LEAF_A)
         .send(get(&server, "/v1/models"))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.body().await.unwrap(), "/v1/models");
-    assert_eq!(server.versions(), [Some(rustls::ProtocolVersion::TLSv1_2)]);
+    assert_eq!(server.versions(), [Some(rustls::ProtocolVersion::TLSv1_3)]);
+    assert_eq!(server.groups(), [Some(NamedGroup::X25519MLKEM768)]);
+    server.assert_offered_the_policy();
+}
 
-    // Another key under the same version: refused in the handshake, as a
-    // key failure, before any request.
-    let server = serve_on(Protocols::BothOverTls12, &LEAF_B, &KEY_B, ok()).await;
-    let failure = bound_to(&LEAF_A)
-        .send(get(&server, "/secret"))
+#[tokio::test]
+async fn a_server_with_only_the_second_hybrid_group_is_reached_with_it() {
+    // The client's key share is for X25519MLKEM768; the server asks for
+    // SecP256r1MLKEM768 instead, which the client also offered.
+    let server = serve_on(Protocols::BothWithSecp256r1Mlkem768, &LEAF_A, &KEY_A, ok()).await;
+    let response = bound_to(&LEAF_A)
+        .send(get(&server, "/v1/models"))
         .await
-        .unwrap_err();
-    assert_eq!(failure.key, KeyFailure::PeerLacksKey);
-    assert_eq!(failure.error.kind(), ErrorKind::Attestation);
-    assert!(
-        failure
-            .error
-            .to_string()
-            .contains("does not carry the attested key"),
-        "{}",
-        failure.error
-    );
-    assert!(server.requests().is_empty());
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(server.versions(), [Some(rustls::ProtocolVersion::TLSv1_3)]);
+    assert_eq!(server.groups(), [Some(NamedGroup::secp256r1MLKEM768)]);
+}
 
-    // And the standard checks still come first under that version.
-    let server = serve_on(Protocols::BothOverTls12, &LEAF_A_EXPIRED, &KEY_A, ok()).await;
-    let failure = bound_to(&LEAF_A_EXPIRED)
-        .send(get(&server, "/secret"))
+#[tokio::test]
+async fn a_server_without_tls_1_3_or_a_hybrid_group_is_refused_with_a_network_error() {
+    for protocols in [Protocols::BothOverTls12, Protocols::BothWithClassicalGroups] {
+        // The server holds the attested key, and another one: neither
+        // matters, since the handshake fails before any certificate.
+        for leaf_and_key in [(&LEAF_A, &KEY_A), (&LEAF_B, &KEY_B)] {
+            let server = serve_on(protocols, leaf_and_key.0, leaf_and_key.1, ok()).await;
+            let failure = bound_to(&LEAF_A)
+                .send(get(&server, "/secret"))
+                .await
+                .unwrap_err();
+            assert_eq!(failure.error.kind(), ErrorKind::Network, "{protocols:?}");
+            // Not a channel-binding failure: nothing to verify again for.
+            assert_eq!(failure.key, KeyFailure::None, "{protocols:?}");
+            assert!(
+                refused_in_negotiation(&failure.error),
+                "{protocols:?}: {:?}",
+                failure.error
+            );
+            assert!(server.handshakes().is_empty(), "{protocols:?}");
+            assert!(server.requests().is_empty(), "{protocols:?}");
+            server.assert_offered_the_policy();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_process_wide_default_provider_does_not_weaken_a_pinned_connection() {
+    // A provider with classical groups only, installed as the process's
+    // default. Nothing else in the tests installs one; if something did,
+    // this test still checks that the connection ignores it.
+    let default = rustls::crypto::aws_lc_rs::default_provider();
+    let classical = rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        ],
+        ..default
+    };
+    let _ = classical.install_default();
+
+    let server = serve(&LEAF_A, &KEY_A, ok()).await;
+    let response = bound_to(&LEAF_A)
+        .send(get(&server, "/v1/models"))
         .await
-        .unwrap_err();
-    assert_eq!(failure.key, KeyFailure::PeerLacksKey);
-    assert!(
-        failure.error.to_string().contains("Expired"),
-        "{}",
-        failure.error
-    );
-    assert!(server.requests().is_empty());
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(server.groups(), [Some(NamedGroup::X25519MLKEM768)]);
+    server.assert_offered_the_policy();
 }
 
 #[tokio::test]
@@ -999,6 +1025,8 @@ async fn a_forward_proxy_that_is_reached_over_tls_is_held_to_the_pin_and_fails_c
     assert_eq!(proxy.accepted(), 1);
     assert!(proxy.requests().is_empty());
     assert_eq!(server.accepted(), 0);
+    // The hop to the proxy offered the same TLS policy.
+    proxy.assert_offered_the_policy();
 
     // A loopback request does not use the proxy, and arrives.
     let response = pinned.send(get(&server, "/direct")).await.unwrap();

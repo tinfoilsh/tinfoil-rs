@@ -1785,7 +1785,9 @@ mod over_tls {
 
     use super::*;
     use crate::internal::transport::tls::testing::made::{KEY_A, LEAF_A};
-    use crate::internal::transport::tls::testing::{Handler, Protocols, Seen, full, roots, serve};
+    use crate::internal::transport::tls::testing::{
+        Handler, Protocols, Seen, full, refused_in_negotiation, roots, serve,
+    };
 
     fn https(port: u16, path: &str) -> Url {
         Url::parse(&format!("https://127.0.0.1:{port}{path}")).expect("url")
@@ -1803,6 +1805,53 @@ mod over_tls {
         assert!(result.is_err());
         assert_eq!(server.offered(), [["h2", "http/1.1"]]);
         assert!(server.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_carrier_is_tls_1_3_with_x25519mlkem768() {
+        let handler: Handler = Arc::new(|_| Box::pin(async { hyper::Response::new(full("ok")) }));
+        let server = serve(&LEAF_A, &KEY_A, Protocols::Both, handler).await;
+        let mode = EhbpMode {
+            proxy: None,
+            roots: Some(roots()),
+        };
+        let bound = bind(&mode, Some(&key(1).public_hex)).expect("bound");
+        // A request without a body is not sealed, so the server needs no
+        // key to answer it.
+        let sent = bound.round_trip(get(https(server.port, "/v1/models")));
+        let response = tokio::time::timeout(PATIENCE, sent)
+            .await
+            .expect("in time")
+            .expect("a response");
+        assert_eq!(text(response).await, "ok");
+        assert_eq!(server.versions(), [Some(rustls::ProtocolVersion::TLSv1_3)]);
+        assert_eq!(server.groups(), [Some(rustls::NamedGroup::X25519MLKEM768)]);
+        server.assert_offered_the_policy();
+    }
+
+    #[tokio::test]
+    async fn a_server_without_tls_1_3_or_a_hybrid_group_is_refused_with_a_network_error() {
+        for protocols in [Protocols::BothOverTls12, Protocols::BothWithClassicalGroups] {
+            let handler: Handler = Arc::new(|_| Box::pin(async { hyper::Response::new(full("")) }));
+            let server = serve(&LEAF_A, &KEY_A, protocols, handler).await;
+            // The production carrier, and one that trusts the tests'
+            // authority: the handshake fails before any certificate.
+            let trusting = EhbpMode {
+                proxy: None,
+                roots: Some(roots()),
+            };
+            for bound in [
+                bound(&key(1)),
+                bind(&trusting, Some(&key(1).public_hex)).expect("bound"),
+            ] {
+                let sent = bound.round_trip(post(https(server.port, "/v1/chat"), "{}"));
+                let result = tokio::time::timeout(PATIENCE, sent).await.expect("in time");
+                let error = ordinary(result, ErrorKind::Network);
+                assert!(refused_in_negotiation(&error), "{protocols:?}: {error:?}");
+            }
+            assert!(server.seen().is_empty(), "{protocols:?}");
+            server.assert_offered_the_policy();
+        }
     }
 
     #[tokio::test]
