@@ -17,17 +17,18 @@ use crate::verifier::{BoxError, Policy, VerificationReport, VerifiedFacts};
 /// exists only inside [`Ehbp`](Transport::Ehbp), so that it cannot be
 /// combined with a pinned connection.
 ///
-/// Under either transport, every TLS connection that the client opens
-/// itself, to the enclave, to a proxy, to Tinfoil's router endpoint or to
-/// one of this crate's relays for an attestation document, offers TLS 1.3
-/// only and the hybrid post-quantum key exchange groups `X25519MLKEM768`
-/// and `SecP256r1MLKEM768` only. A server that accepts neither fails the
+/// The pinned connections of [`Tls`](Transport::Tls), to the enclave and
+/// to an HTTPS forward proxy, offer TLS 1.3 only and the hybrid
+/// post-quantum key exchange groups `X25519MLKEM768` and
+/// `SecP256r1MLKEM768` only. A server that accepts neither fails the
 /// handshake with a network error, and no request is sent to it. The
 /// settings are the client's own: no process-wide default is read or
-/// changed. A `fetch_attestation` or `fetch_router_attestation` closure
-/// opens its own connections and carries its own TLS policy; the built-in
-/// relays, such as [`AttestationRelay`](crate::AttestationRelay), use the
-/// client's.
+/// changed. Every other connection, such as an attestation fetch, router
+/// discovery, a relay of this crate or an EHBP request, uses the defaults
+/// of the `aws-lc-rs` provider: TLS 1.3 or 1.2, and `X25519MLKEM768` first
+/// with a classical fallback. A `fetch_attestation` or
+/// `fetch_router_attestation` closure opens its own connections, with its
+/// own TLS settings.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Transport {

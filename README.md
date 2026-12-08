@@ -174,7 +174,9 @@ The proxy URL must be absolute and use HTTPS, without credentials, a query strin
 
 ### TLS version and key exchange
 
-Every TLS connection that a client opens uses TLS 1.3 and a hybrid post-quantum key exchange: the pinned connection to the enclave, each attestation fetch, router discovery, the relays, the EHBP requests whether direct or through a proxy, and the TLS connection to an HTTPS forward proxy. A client offers TLS 1.3 only, and the key exchange groups `X25519MLKEM768` and then `SecP256r1MLKEM768`, and no classical group. A server, a relay or a proxy that accepts neither TLS 1.3 nor one of these groups fails the handshake, which is a network error, and no request is sent to it. These settings belong to each client's own TLS configuration: the SDK installs no process-wide default crypto provider, and one that the process installs does not change them. A `fetch_attestation` or `fetch_router_attestation` closure opens its own connections, so it carries its own TLS policy; what it returns is verified like any other document.
+The pinned connections of the `Tls` transport, to the enclave and to an HTTPS forward proxy, including those that follow a re-verification, use TLS 1.3 and a hybrid post-quantum key exchange. They offer TLS 1.3 only, and the key exchange groups `X25519MLKEM768` and then `SecP256r1MLKEM768`, and no classical group. A server that accepts neither TLS 1.3 nor one of these groups fails the handshake, which is a network error, and no request is sent to it. The client accepts no TLS options for these connections, and the settings belong to each client's own TLS configuration: the SDK installs no process-wide default crypto provider, and one that the process installs does not change them.
+
+Every other connection, such as the attestation fetches, router discovery, the relays and the EHBP requests, whether direct or through a proxy, uses the defaults of the `aws-lc-rs` provider: TLS 1.3 or 1.2, and `X25519MLKEM768` first with a fallback to `X25519`, `secp256r1` and `secp384r1`. These connections carry material that is verified by signature, or bodies that EHBP seals, so they keep working through TLS-inspecting proxies and hosts without a hybrid group. EHBP seals bodies with X25519, which is not post-quantum. A `fetch_attestation` or `fetch_router_attestation` closure opens its own connections, with its own TLS settings; what it returns is verified like any other document.
 
 ## Reaching only your own origin
 
@@ -297,7 +299,7 @@ Errors of the SDK are `tinfoil::Error` values. `kind()` says what to do about on
 | `ErrorKind` | meaning | what to do |
 |---|---|---|
 | `Configuration` | Invalid options, or a request that the client cannot protect (another origin, a reserved header). | Fix the caller; retrying will not help. |
-| `Network` | The client could not reach what it needed, a server accepted neither TLS 1.3 nor a hybrid post-quantum key exchange group, or a deadline passed (`is_timeout()`). | Retry later with the same client. |
+| `Network` | The client could not reach what it needed, the enclave accepted neither TLS 1.3 nor a hybrid post-quantum key exchange group on a pinned connection, or a deadline passed (`is_timeout()`). | Retry later with the same client. |
 | `Attestation` | The enclave could not be trusted, or its answer could not be authenticated. | The client verifies again on the next request. A failure that persists deserves an investigation. |
 | `Random` | Not a category of the SDK: the operating system's random number generator failed while a router client without the `user_cache_secret` option generated the secret of the process. `source()` is the `getrandom::Error`. | The environment is broken; a later `connect` tries to generate the secret again. |
 

@@ -43,10 +43,10 @@ pub type FetchFuture<T> = Pin<Box<dyn Future<Output = Result<T, BoxError>> + Sen
 /// it as its source, unless it is this crate's [`Error`], which keeps its
 /// kind. A configuration error is not retried.
 ///
-/// A fetcher opens its own connections, so it carries its own TLS policy:
-/// the client's TLS 1.3 and post-quantum key exchange settings (see
-/// [`Transport`](crate::Transport)) do not apply to it. The relays of this
-/// crate, such as [`AttestationRelay`], use the client's settings.
+/// A fetcher opens its own connections, with its own TLS settings. The
+/// relays of this crate, such as [`AttestationRelay`], use those of the client's
+/// other connections that are not pinned (see
+/// [`Transport`](crate::Transport)).
 ///
 /// A closure `Fn(String, [u8; NONCE_SIZE]) -> F`, where `F` is a future
 /// that returns `Result<Vec<u8>, BoxError>`, is a fetcher:
@@ -129,10 +129,10 @@ pub type RouterAttestation = (String, Vec<u8>);
 /// only pass the connection through to the router that the document
 /// attests.
 ///
-/// A fetcher opens its own connections, so it carries its own TLS policy:
-/// the client's TLS 1.3 and post-quantum key exchange settings (see
-/// [`Transport`](crate::Transport)) do not apply to it. The relays of this
-/// crate, such as [`RouterAttestationRelay`], use the client's settings.
+/// A fetcher opens its own connections, with its own TLS settings. The
+/// relays of this crate, such as [`RouterAttestationRelay`], use those of the client's
+/// other connections that are not pinned (see
+/// [`Transport`](crate::Transport)).
 ///
 /// The client drops the returned future after 30 seconds, when the
 /// caller drops the future of `connect`, or when discovery's 30 seconds
