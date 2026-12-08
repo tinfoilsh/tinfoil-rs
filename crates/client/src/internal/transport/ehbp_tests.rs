@@ -1786,7 +1786,7 @@ mod over_tls {
     use super::*;
     use crate::internal::transport::tls::testing::made::{KEY_A, LEAF_A};
     use crate::internal::transport::tls::testing::{
-        Handler, Protocols, Seen, full, refused_in_negotiation, roots, serve,
+        Handler, Protocols, Seen, full, refused_certificate, roots, serve,
     };
 
     fn https(port: u16, path: &str) -> Url {
@@ -1808,7 +1808,7 @@ mod over_tls {
     }
 
     #[tokio::test]
-    async fn the_carrier_is_tls_1_3_with_x25519mlkem768() {
+    async fn the_carrier_offers_the_provider_defaults_and_agrees_on_x25519mlkem768() {
         let handler: Handler = Arc::new(|_| Box::pin(async { hyper::Response::new(full("ok")) }));
         let server = serve(&LEAF_A, &KEY_A, Protocols::Both, handler).await;
         let mode = EhbpMode {
@@ -1826,31 +1826,39 @@ mod over_tls {
         assert_eq!(text(response).await, "ok");
         assert_eq!(server.versions(), [Some(rustls::ProtocolVersion::TLSv1_3)]);
         assert_eq!(server.groups(), [Some(rustls::NamedGroup::X25519MLKEM768)]);
-        server.assert_offered_the_policy();
+        server.assert_offered_the_defaults();
     }
 
     #[tokio::test]
-    async fn a_server_without_tls_1_3_or_a_hybrid_group_is_refused_with_a_network_error() {
+    async fn a_server_without_tls_1_3_or_a_hybrid_group_is_reached() {
         for protocols in [Protocols::BothOverTls12, Protocols::BothWithClassicalGroups] {
-            let handler: Handler = Arc::new(|_| Box::pin(async { hyper::Response::new(full("")) }));
+            let handler: Handler =
+                Arc::new(|_| Box::pin(async { hyper::Response::new(full("ok")) }));
             let server = serve(&LEAF_A, &KEY_A, protocols, handler).await;
-            // The production carrier, and one that trusts the tests'
-            // authority: the handshake fails before any certificate.
+            // A carrier that trusts the tests' authority: a request
+            // without a body, which is not sealed, gets its answer.
             let trusting = EhbpMode {
                 proxy: None,
                 roots: Some(roots()),
             };
-            for bound in [
-                bound(&key(1)),
-                bind(&trusting, Some(&key(1).public_hex)).expect("bound"),
-            ] {
-                let sent = bound.round_trip(post(https(server.port, "/v1/chat"), "{}"));
-                let result = tokio::time::timeout(PATIENCE, sent).await.expect("in time");
-                let error = ordinary(result, ErrorKind::Network);
-                assert!(refused_in_negotiation(&error), "{protocols:?}: {error:?}");
-            }
-            assert!(server.seen().is_empty(), "{protocols:?}");
-            server.assert_offered_the_policy();
+            let trusted = bind(&trusting, Some(&key(1).public_hex)).expect("bound");
+            let sent = trusted.round_trip(get(https(server.port, "/v1/models")));
+            let response = tokio::time::timeout(PATIENCE, sent)
+                .await
+                .expect("in time")
+                .expect("a response");
+            assert_eq!(text(response).await, "ok", "{protocols:?}");
+
+            // The production carrier gets as far as the certificate, which
+            // its roots do not accept: the version and the group were
+            // agreed on.
+            let sent = bound(&key(1)).round_trip(post(https(server.port, "/v1/chat"), "{}"));
+            let result = tokio::time::timeout(PATIENCE, sent).await.expect("in time");
+            let error = ordinary(result, ErrorKind::Network);
+            assert!(refused_certificate(&error), "{protocols:?}: {error:?}");
+
+            assert_eq!(server.seen().len(), 1, "{protocols:?}");
+            server.assert_offered_the_defaults();
         }
     }
 

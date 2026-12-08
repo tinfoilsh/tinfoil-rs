@@ -103,9 +103,9 @@ http-body-util = "0.1"
 # aws-lc-sys 0.36 failed to link on Windows MSVC (`__builtin_bswap` probe
 # run with the wrong compiler); aws-lc-rs #1086 fixed that, and the Windows
 # job of test.yml checks the link.
-# Every connection is TLS 1.3 only, so the crate needs no `tls12`
-# (reqwest still enables it, and the configurations exclude it).
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
+# `tls12` for the connections that are not pinned, which keep the
+# provider's default versions; the pinned connections are TLS 1.3 only.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 # Prebuilt NASM objects, so that a Windows x86_64 build does not need NASM
 # installed. Builds that have NASM still use it. 1.16.3 is the first release
 # that requires aws-lc-sys 0.40, which carries the Windows MSVC link fix
@@ -159,7 +159,8 @@ x509-cert = { version = "0.2", default-features = false, features = ["std"] }
 hyper = { version = "1", default-features = false, features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["server-auto", "tokio"] }
 # The local TLS server of the TLS transport mode's tests. `tls12` for the
-# server that speaks nothing later than TLS 1.2, which the clients refuse.
+# server that speaks nothing later than TLS 1.2, which the pinned
+# connections refuse.
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 
 [[example]]

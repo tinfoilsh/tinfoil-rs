@@ -272,20 +272,31 @@ pub(crate) enum Protocols {
     /// HTTP/1.1 only, over TLS as for [`Both`](Protocols::Both).
     Http1Only,
     /// HTTP/2 and HTTP/1.1, over TLS 1.2 and no later version, with the
-    /// provider's default groups: a server that the clients refuse.
+    /// provider's default groups: a server that the pinned connections
+    /// refuse, and that the others reach.
     BothOverTls12,
     /// HTTP/2 and HTTP/1.1, over TLS 1.3 with the classical groups
-    /// `X25519` and `secp256r1` only: a server that the clients refuse.
+    /// `X25519` and `secp256r1` only: a server that the pinned connections
+    /// refuse, and that the others reach.
     BothWithClassicalGroups,
     /// HTTP/2 and HTTP/1.1, over TLS 1.3 with `SecP256r1MLKEM768` only:
-    /// the clients' second choice, which they reach after the server asks
-    /// for it.
+    /// the pinned connections' second choice, which they reach after the
+    /// server asks for it.
     BothWithSecp256r1Mlkem768,
 }
 
-/// The key exchange groups of the clients, in their order.
+/// The key exchange groups of the pinned connections, in their order.
 pub(crate) const HYBRID_GROUPS: [NamedGroup; 2] =
     [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768];
+
+/// The key exchange groups of the connections that are not pinned, in
+/// their order: the defaults of the `aws-lc-rs` provider.
+pub(crate) const DEFAULT_GROUPS: [NamedGroup; 4] = [
+    NamedGroup::X25519MLKEM768,
+    NamedGroup::X25519,
+    NamedGroup::secp256r1,
+    NamedGroup::secp384r1,
+];
 
 /// The TLS error that `error` is or holds somewhere in its chain of
 /// sources, I/O errors opened.
@@ -308,6 +319,19 @@ pub(crate) fn refused_in_negotiation(error: &(dyn std::error::Error + 'static)) 
         tls_error_in(error),
         Some(rustls::Error::AlertReceived(
             rustls::AlertDescription::ProtocolVersion | rustls::AlertDescription::HandshakeFailure
+        ))
+    )
+}
+
+/// Whether `error` is a handshake that got past the negotiation of the
+/// version and the group and failed on the server's certificate, which
+/// was issued by the tests' authority: what a client that trusts only the
+/// compiled-in roots reports.
+pub(crate) fn refused_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        tls_error_in(error),
+        Some(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer
         ))
     )
 }
@@ -364,10 +388,10 @@ impl Server {
     pub(crate) fn groups(&self) -> Vec<Option<rustls::NamedGroup>> {
         self.groups.lock().unwrap().clone()
     }
-    /// Asserts that every client hello offered the clients' TLS policy:
-    /// the hybrid groups in their order and nothing else, and TLS 1.3
-    /// cipher suites only.
-    pub(crate) fn assert_offered_the_policy(&self) {
+    /// Asserts that every client hello offered the TLS policy of the
+    /// pinned connections: the hybrid groups in their order and nothing
+    /// else, and TLS 1.3 cipher suites only.
+    pub(crate) fn assert_offered_the_pinned_policy(&self) {
         let groups = self.offered_groups();
         assert!(!groups.is_empty(), "no client hello");
         for offered in groups {
@@ -380,6 +404,28 @@ impl Server {
                     .iter()
                     .all(|suite| format!("{suite:?}").starts_with("TLS13_")),
                 "{offered:?}"
+            );
+        }
+    }
+    /// Asserts that every client hello offered the defaults of the
+    /// `aws-lc-rs` provider, as the connections that are not pinned do:
+    /// the groups of [`DEFAULT_GROUPS`] in their order, and TLS 1.2 cipher
+    /// suites next to those of TLS 1.3.
+    pub(crate) fn assert_offered_the_defaults(&self) {
+        let groups = self.offered_groups();
+        assert!(!groups.is_empty(), "no client hello");
+        for offered in groups {
+            assert_eq!(offered, DEFAULT_GROUPS);
+        }
+        for offered in self.offered_suites() {
+            let names: Vec<String> = offered.iter().map(|suite| format!("{suite:?}")).collect();
+            assert!(
+                names.iter().any(|name| name.starts_with("TLS13_")),
+                "{names:?}"
+            );
+            assert!(
+                names.iter().any(|name| name.starts_with("TLS_ECDHE_")),
+                "{names:?}"
             );
         }
     }

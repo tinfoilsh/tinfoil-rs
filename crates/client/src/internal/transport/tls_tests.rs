@@ -342,7 +342,7 @@ async fn a_connection_agrees_on_the_post_quantum_hybrid_key_exchange() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(server.versions(), [Some(rustls::ProtocolVersion::TLSv1_3)]);
     assert_eq!(server.groups(), [Some(NamedGroup::X25519MLKEM768)]);
-    server.assert_offered_the_policy();
+    server.assert_offered_the_pinned_policy();
 }
 
 #[tokio::test]
@@ -380,9 +380,63 @@ async fn a_server_without_tls_1_3_or_a_hybrid_group_is_refused_with_a_network_er
             );
             assert!(server.handshakes().is_empty(), "{protocols:?}");
             assert!(server.requests().is_empty(), "{protocols:?}");
-            server.assert_offered_the_policy();
+            server.assert_offered_the_pinned_policy();
         }
     }
+}
+
+/// Set in the process of its own that
+/// [`a_classical_process_default_provider_does_not_weaken_a_pinned_connection`]
+/// runs in.
+const ALONE: &str = "TINFOIL_TEST_CLASSICAL_PROCESS_DEFAULT";
+
+#[test]
+fn a_classical_process_default_provider_does_not_weaken_a_pinned_connection() {
+    if std::env::var_os(ALONE).is_none() {
+        // Any rustls builder that another test of this process reaches
+        // first installs a default provider, so the test runs again, alone,
+        // in a process of its own.
+        let path = module_path!();
+        let name = format!(
+            "{}::a_classical_process_default_provider_does_not_weaken_a_pinned_connection",
+            &path[path.find("::").unwrap() + 2..]
+        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(ALONE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        return;
+    }
+
+    let default = rustls::crypto::aws_lc_rs::default_provider();
+    let classical = rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        ],
+        ..default
+    };
+    classical
+        .install_default()
+        .expect("no default provider was installed before");
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let server = serve(&LEAF_A, &KEY_A, ok()).await;
+            let response = bound_to(&LEAF_A)
+                .send(get(&server, "/v1/models"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(server.versions(), [Some(rustls::ProtocolVersion::TLSv1_3)]);
+            assert_eq!(server.groups(), [Some(NamedGroup::X25519MLKEM768)]);
+            server.assert_offered_the_pinned_policy();
+        });
 }
 
 #[tokio::test]
@@ -1001,7 +1055,7 @@ async fn a_forward_proxy_that_is_reached_over_tls_is_held_to_the_pin_and_fails_c
     assert!(proxy.requests().is_empty());
     assert_eq!(server.accepted(), 0);
     // The hop to the proxy offered the same TLS policy.
-    proxy.assert_offered_the_policy();
+    proxy.assert_offered_the_pinned_policy();
 
     // A loopback request does not use the proxy, and arrives.
     let response = pinned.send(get(&server, "/direct")).await.unwrap();

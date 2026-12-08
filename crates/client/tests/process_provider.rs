@@ -1,5 +1,7 @@
-//! A process-wide default crypto provider does not weaken the client's
-//! connections.
+//! A process-wide default crypto provider does not change the key exchange
+//! groups of the attestation fetch, which is not pinned: it keeps offering
+//! the hybrid `X25519MLKEM768` first. The pinned connections have a test of
+//! their own, inside the crate.
 //!
 //! The test installs a provider with classical key exchange groups only as
 //! the process's default, so it runs in a binary of its own: any rustls
@@ -86,7 +88,7 @@ fn serve() -> (u16, mpsc::Receiver<Seen>) {
 }
 
 #[tokio::test]
-async fn a_classical_process_default_provider_does_not_change_the_clients_groups() {
+async fn a_classical_process_default_provider_does_not_change_the_fetchs_groups() {
     // The first rustls call of the process, so the install must succeed.
     let default = provider::default_provider();
     let classical = CryptoProvider {
@@ -112,9 +114,16 @@ async fn a_classical_process_default_provider_does_not_change_the_clients_groups
     let (offered, chosen) = seen
         .recv_timeout(Duration::from_secs(10))
         .expect("a client hello");
+    // The defaults of the client's own aws-lc-rs provider, the hybrid
+    // first, and not the classical groups of the process's default.
     assert_eq!(
         offered,
-        [NamedGroup::X25519MLKEM768, NamedGroup::secp256r1MLKEM768]
+        [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ]
     );
     assert_eq!(chosen, Some(NamedGroup::X25519MLKEM768));
 }

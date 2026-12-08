@@ -18,9 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, ErrorKind};
 use crate::internal::BoxFuture;
 use crate::internal::enclave::Evidence;
-use crate::internal::fetch::{
-    alpn_protocols, compiled_in_roots, lower_hex, never_proxied, route, tls_config, tls_provider,
-};
+use crate::internal::fetch::{alpn_protocols, compiled_in_roots, lower_hex, never_proxied, route};
 use crate::internal::transport::{Failure, Mode, RoundTrip};
 
 /// Pins connections to the TLS key of the current verification.
@@ -30,7 +28,7 @@ use crate::internal::transport::{Failure, Mode, RoundTrip};
 ///   by the caller is refused the same way.
 /// - **Binding.** [`bind`](Mode::bind) builds one `reqwest::Client` for the
 ///   fingerprint, with a TLS configuration of its own under the policy of
-///   [`tls_config`] (TLS 1.3, hybrid post-quantum key exchange groups
+///   [`pinned_config`] (TLS 1.3, hybrid post-quantum key exchange groups
 ///   only), handed to `reqwest` as a preconfigured
 ///   TLS stack so that connections are pooled as usual. A connection
 ///   offers HTTP/2 and HTTP/1.1; over HTTP/2 the requests of a binding
@@ -124,7 +122,7 @@ impl<V: Evidence> Mode<V> for TlsMode {
             .tls_public_key_fp()
             .ok_or_else(|| Error::attestation("document endorses no \"tls\" key"))?;
         let verifier = PinnedServerVerifier::new(fingerprint, Arc::clone(&self.roots))?;
-        let mut tls = tls_config()?
+        let mut tls = pinned_config()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
@@ -137,6 +135,52 @@ impl<V: Evidence> Mode<V> for TlsMode {
             direct: self.client(tls, true)?,
         }))
     }
+}
+
+/// The start of the TLS configuration of every pinned connection, which
+/// sets its TLS policy:
+///
+/// - TLS 1.3 only. TLS 1.2 and earlier versions are neither offered nor
+///   accepted.
+/// - The key exchange groups of [`PINNED_KX_GROUPS`] only, all of them
+///   hybrid post-quantum groups. A server that accepts none of them fails
+///   the handshake rather than fall back to a classical group.
+/// - The provider's TLS 1.3 cipher suites.
+///
+/// The provider is aws-lc-rs, given to each configuration. Nothing is
+/// installed as the process's default provider, and nothing that the
+/// process installs there changes these connections. The connections that
+/// are not pinned keep the provider's defaults (see
+/// [`tls_builder`](crate::internal::fetch::tls_builder)).
+pub(crate) fn pinned_config()
+-> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, Error> {
+    ClientConfig::builder_with_provider(pinned_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| Error::wrap(ErrorKind::Configuration, error))
+}
+
+/// The key exchange groups that every pinned connection offers, in order
+/// of preference. Both are hybrids of a classical group with ML-KEM; the
+/// provider has no `SecP384r1MLKEM1024`.
+pub(crate) const PINNED_KX_GROUPS: [&dyn rustls::crypto::SupportedKxGroup; 2] = [
+    rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
+];
+
+/// The aws-lc-rs provider, limited to its TLS 1.3 cipher suites and to the
+/// key exchange groups of [`PINNED_KX_GROUPS`]: the provider of
+/// [`pinned_config`], and of the certificate verifier that it installs.
+pub(crate) fn pinned_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: provider
+            .cipher_suites
+            .into_iter()
+            .filter(|suite| matches!(suite, rustls::SupportedCipherSuite::Tls13(_)))
+            .collect(),
+        kx_groups: PINNED_KX_GROUPS.to_vec(),
+        ..provider
+    })
 }
 
 /// The clients of one binding. Every connection of either is pinned to the
@@ -266,7 +310,7 @@ impl StdError for KeyMismatch {}
 ///
 /// A mismatch fails the handshake. The signatures of the handshake are
 /// checked by the standard verifier with the algorithms of
-/// [`tls_provider`].
+/// [`pinned_provider`].
 #[derive(Debug)]
 pub(crate) struct PinnedServerVerifier {
     /// The attested fingerprint.
@@ -284,7 +328,7 @@ impl PinnedServerVerifier {
                 "the TLS transport mode requires a verified certificate fingerprint",
             ));
         }
-        let webpki = WebPkiServerVerifier::builder_with_provider(roots, tls_provider())
+        let webpki = WebPkiServerVerifier::builder_with_provider(roots, pinned_provider())
             .build()
             .map_err(|error| Error::wrap(ErrorKind::Configuration, error))?;
         Ok(Self {
