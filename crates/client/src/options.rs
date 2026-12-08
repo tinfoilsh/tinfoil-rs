@@ -23,8 +23,9 @@ use crate::verifier::{BoxError, Policy, VerificationReport, VerifiedFacts};
 /// `SecP256r1MLKEM768` only. A server that accepts neither fails the
 /// handshake with a network error, and no request is sent to it. The
 /// settings are the client's own: no process-wide default is read or
-/// changed. Every other connection, such as an attestation fetch, router
-/// discovery, a relay of this crate or an EHBP request, uses the defaults
+/// changed. Every other TLS connection that the client opens itself, such
+/// as an attestation fetch, router discovery, a relay of this crate over
+/// HTTPS or an EHBP request, uses the defaults
 /// of the `aws-lc-rs` provider: TLS 1.3 or 1.2, and `X25519MLKEM768` first
 /// with a classical fallback. A `fetch_attestation` or
 /// `fetch_router_attestation` closure opens its own connections, with its
