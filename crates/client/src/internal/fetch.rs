@@ -115,9 +115,10 @@ pub(crate) fn relay_client_for(url: &Url) -> Result<Client, Error> {
 /// and candidate routers with their documents.
 ///
 /// - Certificates are checked in the standard way against the root
-///   certificates that are compiled in, on the `aws-lc-rs` provider. The
-///   operating system's trust store and `SSL_CERT_FILE` are not read, so
-///   the result does not depend on the machine.
+///   certificates that are compiled in, with the TLS settings of
+///   [`tls_builder`]. The operating system's trust store and
+///   `SSL_CERT_FILE` are not read, so the result does not depend on the
+///   machine.
 /// - Only `https://` URLs are requested.
 /// - Redirects are followed under the rule of [`redirect_policy`], and no
 ///   connection is kept for reuse.
@@ -233,9 +234,18 @@ fn client_builder(https_only: bool) -> Result<ClientBuilder, Error> {
 }
 
 /// A client builder with the certificate checks that every client of this
-/// crate starts from: the standard checks against the root certificates
-/// that are compiled in, on the `aws-lc-rs` provider. Its connections offer the
+/// crate for unpinned connections starts from: the standard checks against
+/// the root certificates that are compiled in. Its connections offer the
 /// protocols of [`alpn_protocols`].
+///
+/// Its TLS settings are the defaults of the `aws-lc-rs` provider, given to
+/// each configuration rather than read from the process: TLS 1.3 and 1.2,
+/// and the key exchange groups `X25519MLKEM768` first, then the classical
+/// `X25519`, `secp256r1` and `secp384r1`. These connections carry material
+/// that proves itself, or bodies that EHBP seals, so they keep a classical
+/// fallback for servers and proxies that offer no hybrid group. Only the
+/// pinned connections of the TLS transport mode are restricted further
+/// (see [`pinned_config`](crate::internal::transport::tls::pinned_config)).
 pub(crate) fn tls_builder() -> Result<ClientBuilder, Error> {
     tls_builder_with(compiled_in_roots())
 }
@@ -536,6 +546,89 @@ mod tests {
             .expect_err("an untrusted server");
         assert_eq!(error.kind(), ErrorKind::Network);
         assert_eq!(server.offered(), [["h2", "http/1.1"]]);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_offers_the_provider_defaults_and_agrees_on_x25519mlkem768() {
+        use crate::internal::transport::tls::testing::made::{KEY_A, LEAF_A};
+        use crate::internal::transport::tls::testing::{Handler, Protocols, full, roots, serve};
+
+        let handler: Handler = Arc::new(|_| Box::pin(async { hyper::Response::new(full("{}")) }));
+        let server = serve(&LEAF_A, &KEY_A, Protocols::Both, handler).await;
+        let url = Url::parse(&format!("https://127.0.0.1:{}/", server.port)).expect("url");
+        // The configuration of every client for unattested material, with
+        // the tests' authority in place of the compiled-in roots.
+        let client = tls_builder_with(roots())
+            .expect("builder")
+            .no_proxy()
+            .build()
+            .expect("client");
+        let body = get_bounded(&client, url, 1024, Duration::from_secs(10), "document")
+            .await
+            .expect("a document");
+        assert_eq!(body, b"{}");
+        assert_eq!(server.versions(), [Some(rustls::ProtocolVersion::TLSv1_3)]);
+        assert_eq!(server.groups(), [Some(rustls::NamedGroup::X25519MLKEM768)]);
+        server.assert_offered_the_defaults();
+    }
+
+    #[tokio::test]
+    async fn a_document_from_a_server_without_tls_1_3_or_a_hybrid_group_is_fetched() {
+        use crate::internal::transport::tls::testing::made::{KEY_A, LEAF_A};
+        use crate::internal::transport::tls::testing::{
+            Handler, Protocols, full, refused_certificate, roots, serve,
+        };
+
+        for (protocols, version, group) in [
+            (
+                Protocols::BothOverTls12,
+                rustls::ProtocolVersion::TLSv1_2,
+                rustls::NamedGroup::X25519,
+            ),
+            (
+                Protocols::BothWithClassicalGroups,
+                rustls::ProtocolVersion::TLSv1_3,
+                rustls::NamedGroup::X25519,
+            ),
+        ] {
+            let handler: Handler =
+                Arc::new(|_| Box::pin(async { hyper::Response::new(full("{}")) }));
+            let server = serve(&LEAF_A, &KEY_A, protocols, handler).await;
+            let host = format!("127.0.0.1:{}", server.port);
+
+            // The configuration of the fetch, with the tests' authority in
+            // place of the compiled-in roots: the document arrives.
+            let client = tls_builder_with(roots())
+                .expect("builder")
+                .no_proxy()
+                .build()
+                .expect("client");
+            let url = Url::parse(&format!("https://{host}/")).expect("url");
+            let body = get_bounded(&client, url, 1024, Duration::from_secs(10), "document")
+                .await
+                .expect("a document");
+            assert_eq!(body, b"{}", "{protocols:?}");
+            assert_eq!(server.versions(), [Some(version)], "{protocols:?}");
+            assert_eq!(server.groups(), [Some(group)], "{protocols:?}");
+
+            // The production fetch and a relay's fetch get as far as the
+            // certificate, which their roots do not accept: the version
+            // and the group were agreed on.
+            let error = document_through(&host, &crate::verifier::random_nonce().unwrap(), None)
+                .await
+                .expect_err("a certificate of the tests' authority");
+            assert_eq!(error.kind(), ErrorKind::Network, "{protocols:?}");
+            assert!(refused_certificate(&error), "{protocols:?}: {error:?}");
+            let url = Url::parse(&format!("https://{host}/relay?nonce=00")).expect("url");
+            let error = relayed(url)
+                .await
+                .expect_err("a certificate of the tests' authority");
+            assert_eq!(error.kind(), ErrorKind::Network, "{protocols:?}");
+            assert!(refused_certificate(&error), "{protocols:?}: {error:?}");
+
+            assert_eq!(server.seen().len(), 1, "{protocols:?}");
+            server.assert_offered_the_defaults();
+        }
     }
 
     #[test]

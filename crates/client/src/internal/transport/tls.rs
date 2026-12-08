@@ -8,7 +8,6 @@ use reqwest::header::HOST;
 use reqwest::{Client, Request, Response};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, OtherError, RootCertStore,
@@ -28,8 +27,9 @@ use crate::internal::transport::{Failure, Mode, RoundTrip};
 ///   request is a configuration error before any I/O. A `Host` header set
 ///   by the caller is refused the same way.
 /// - **Binding.** [`bind`](Mode::bind) builds one `reqwest::Client` for the
-///   fingerprint, with a TLS configuration of its own on the `aws-lc-rs`
-///   provider (TLS 1.2 and 1.3), handed to `reqwest` as a preconfigured
+///   fingerprint, with a TLS configuration of its own under the policy of
+///   [`pinned_config`] (TLS 1.3, hybrid post-quantum key exchange groups
+///   only), handed to `reqwest` as a preconfigured
 ///   TLS stack so that connections are pooled as usual. A connection
 ///   offers HTTP/2 and HTTP/1.1; over HTTP/2 the requests of a binding
 ///   share one connection, which was checked when it was opened. Evidence without a
@@ -51,7 +51,10 @@ use crate::internal::transport::{Failure, Mode, RoundTrip};
 ///   the validity, the name or the pin) never reached the enclave's
 ///   application. It is reported as an attestation error marked
 ///   [`Failure::peer_lacks_key`], which makes the transport verify again.
-///   Every other failure is a network error.
+///   Every other failure is a network error, a handshake that fails
+///   because the server accepts neither TLS 1.3 nor any of the offered
+///   key exchange groups among them: it says nothing about the server's
+///   key, so it does not make the transport verify again.
 /// - **Retirement.** A binding owns its `reqwest::Client` and with it its
 ///   connection pool. The transport drops the binding when a newer
 ///   verification replaces it, or when its verification is invalidated by
@@ -119,9 +122,7 @@ impl<V: Evidence> Mode<V> for TlsMode {
             .tls_public_key_fp()
             .ok_or_else(|| Error::attestation("document endorses no \"tls\" key"))?;
         let verifier = PinnedServerVerifier::new(fingerprint, Arc::clone(&self.roots))?;
-        let mut tls = ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|error| Error::wrap(ErrorKind::Configuration, error))?
+        let mut tls = pinned_config()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
@@ -136,10 +137,50 @@ impl<V: Evidence> Mode<V> for TlsMode {
     }
 }
 
-/// The `aws-lc-rs` provider, the only one that the crate is built with. It
-/// offers the X25519MLKEM768 hybrid key exchange first.
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+/// The start of the TLS configuration of every pinned connection, which
+/// sets its TLS policy:
+///
+/// - TLS 1.3 only. TLS 1.2 and earlier versions are neither offered nor
+///   accepted.
+/// - The key exchange groups of [`PINNED_KX_GROUPS`] only, all of them
+///   hybrid post-quantum groups. A server that accepts none of them fails
+///   the handshake rather than fall back to a classical group.
+/// - The provider's TLS 1.3 cipher suites.
+///
+/// The provider is aws-lc-rs, given to each configuration. Nothing is
+/// installed as the process's default provider, and nothing that the
+/// process installs there changes these connections. The connections that
+/// are not pinned keep the provider's defaults (see
+/// [`tls_builder`](crate::internal::fetch::tls_builder)).
+pub(crate) fn pinned_config()
+-> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, Error> {
+    ClientConfig::builder_with_provider(pinned_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| Error::wrap(ErrorKind::Configuration, error))
+}
+
+/// The key exchange groups that every pinned connection offers, in order
+/// of preference. Both are hybrids of a classical group with ML-KEM; the
+/// provider has no `SecP384r1MLKEM1024`.
+pub(crate) const PINNED_KX_GROUPS: [&dyn rustls::crypto::SupportedKxGroup; 2] = [
+    rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
+];
+
+/// The aws-lc-rs provider, limited to its TLS 1.3 cipher suites and to the
+/// key exchange groups of [`PINNED_KX_GROUPS`]: the provider of
+/// [`pinned_config`], and of the certificate verifier that it installs.
+pub(crate) fn pinned_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: provider
+            .cipher_suites
+            .into_iter()
+            .filter(|suite| matches!(suite, rustls::SupportedCipherSuite::Tls13(_)))
+            .collect(),
+        kx_groups: PINNED_KX_GROUPS.to_vec(),
+        ..provider
+    })
 }
 
 /// The clients of one binding. Every connection of either is pinned to the
@@ -268,7 +309,8 @@ impl StdError for KeyMismatch {}
 ///    fingerprint that is not such a digest matches nothing.
 ///
 /// A mismatch fails the handshake. The signatures of the handshake are
-/// checked by the standard verifier with the `aws-lc-rs` provider's algorithms.
+/// checked by the standard verifier with the algorithms of
+/// [`pinned_provider`].
 #[derive(Debug)]
 pub(crate) struct PinnedServerVerifier {
     /// The attested fingerprint.
@@ -286,7 +328,7 @@ impl PinnedServerVerifier {
                 "the TLS transport mode requires a verified certificate fingerprint",
             ));
         }
-        let webpki = WebPkiServerVerifier::builder_with_provider(roots, provider())
+        let webpki = WebPkiServerVerifier::builder_with_provider(roots, pinned_provider())
             .build()
             .map_err(|error| Error::wrap(ErrorKind::Configuration, error))?;
         Ok(Self {
