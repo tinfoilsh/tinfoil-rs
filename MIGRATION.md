@@ -1,3 +1,11 @@
+# Changes in 0.3.1
+
+The cargo feature `openai-images` is removed, and `client.images()` with
+it. It turned on async-openai's images API, whose `ImagesResponse::save`
+downloads image URLs with a plain HTTP client, outside the attested client,
+and no Tinfoil model serves image generation. A manifest that names
+`openai-images` has to drop it.
+
 # Migrating from 0.2 to 0.3
 
 Version 0.3 is a rewrite of the SDK around a new attestation format and a new
