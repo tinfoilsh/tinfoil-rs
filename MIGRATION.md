@@ -333,6 +333,13 @@ Since 0.3.0-rc.3, `last_verification()` is named `last_verification_attempt()`
 and the builders' `on_verification` option is named `on_verification_attempt`,
 each with the same signature and behaviour; `current_verification()` is new.
 
+Since 0.3.0, an enclave's attested HPKE key may be in the
+`https://tinfoil.sh/key/mlkem768-x25519-hpke/v1` format as well as the
+`https://tinfoil.sh/key/x25519-hpke/v1` one. `hpke_public_key()` keeps its
+signature and returns a key in either format, so that it can now return a
+1216-byte key, in 2432 hex characters, rather than a 32-byte one;
+`hpke_public_key_format()` says which format it is in.
+
 ## Errors
 
 `tinfoil::Error` is now a struct with a kind, not an enum:
@@ -450,6 +457,16 @@ full rule.
 - **Timeouts.** There is one `timeout` option, which bounds `connect`, each
   verification and each request until its body has been read. Unset, there is
   no overall deadline.
+
+Since 0.3.0, the pinned connections of the `Tls` transport, to the enclave
+and to an HTTPS forward proxy, offer TLS 1.3 only and the hybrid post-quantum
+key exchange groups `X25519MLKEM768` and `SecP256r1MLKEM768`, with no
+classical fallback. Against an enclave, or a proxy on the pinned path, that
+accepts neither TLS 1.3 nor one of these groups, the handshake now fails
+with a `Network` error, and nothing is sent. Every other connection, such
+as the attestation fetches, router discovery, relays and the EHBP requests,
+still accepts TLS 1.2 and a classical group. The README's section on the TLS
+version and key exchange gives the details.
 
 ### Prompt cache secret
 
