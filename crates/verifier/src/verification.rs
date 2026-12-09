@@ -4,8 +4,8 @@ use std::fmt;
 use std::time::SystemTime;
 
 use crate::document::{
-    CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS, CryptoMaterialItem,
-    KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT,
+    CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS, CryptoMaterialItem, HPKE_KEY_FORMATS,
+    KEY_SPKI_FP_SHA256_V1_FORMAT,
 };
 use crate::instant::Instant;
 use crate::measurement::{Expected, Measurement, Register};
@@ -191,11 +191,22 @@ impl VerifiedFacts {
         self.crypto_material_data(CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT)
     }
 
-    /// The endorsed HPKE public key: the `hpke` crypto-material item in the
-    /// X25519 HPKE format. `None` when the document endorses no such item,
-    /// which includes an `hpke` item in another format.
+    /// The endorsed HPKE public key, the raw key in lowercase hex: the data
+    /// of the `hpke` crypto-material item in one of the
+    /// [`HPKE_KEY_FORMATS`]. `None` when the document endorses no such
+    /// item, which includes an `hpke` item in another format.
+    /// [`hpke_public_key_format`](Self::hpke_public_key_format) returns its
+    /// format.
     pub fn hpke_public_key(&self) -> Option<&str> {
-        self.crypto_material_data(CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT)
+        hpke_public_key_item(&self.crypto_material).map(|item| item.data.as_str())
+    }
+
+    /// The format of the endorsed HPKE public key, one of the
+    /// [`HPKE_KEY_FORMATS`], which names the KEM that a request is sealed
+    /// with. `None` exactly when
+    /// [`hpke_public_key`](Self::hpke_public_key) is.
+    pub fn hpke_public_key_format(&self) -> Option<&str> {
+        hpke_public_key_item(&self.crypto_material).map(|item| item.format.as_str())
     }
 
     /// The endorsed key items, which are hash-bound into the quote.
@@ -353,6 +364,16 @@ pub fn crypto_material_data<'a>(
         .iter()
         .find(|item| item.id == id && item.format == format)
         .map(|item| item.data.as_str())
+}
+
+/// Looks up the `hpke` item among endorsed key items, and returns it when
+/// its format is one of the [`HPKE_KEY_FORMATS`]; `None` otherwise.
+///
+/// It is a free function for the same reason as [`crypto_material_data`].
+pub fn hpke_public_key_item(items: &[CryptoMaterialItem]) -> Option<&CryptoMaterialItem> {
+    items.iter().find(|item| {
+        item.id == CRYPTO_MATERIAL_ID_HPKE && HPKE_KEY_FORMATS.contains(&item.format.as_str())
+    })
 }
 
 /// A JSON value of the serialised record: integers, strings, arrays and

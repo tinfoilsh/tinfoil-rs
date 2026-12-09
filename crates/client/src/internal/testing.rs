@@ -11,7 +11,8 @@ use tokio::sync::Notify;
 
 use crate::error::Error;
 use crate::internal::Clock;
-use crate::internal::enclave::{Evidence, Source};
+use crate::internal::enclave::{Evidence, HpkeKey, Source};
+use crate::verifier::KEY_X25519_HPKE_V1_FORMAT;
 
 /// Evidence with the three facts that the transports read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub(crate) struct Record {
     pub(crate) name: &'static str,
     pub(crate) tls: Option<String>,
     pub(crate) hpke: Option<String>,
+    /// The format of `hpke`.
+    pub(crate) hpke_format: &'static str,
     pub(crate) expires: Option<SystemTime>,
 }
 
@@ -30,8 +33,11 @@ impl Evidence for Record {
     fn tls_public_key_fp(&self) -> Option<&str> {
         self.tls.as_deref()
     }
-    fn hpke_public_key(&self) -> Option<&str> {
-        self.hpke.as_deref()
+    fn hpke_public_key(&self) -> Option<HpkeKey<'_>> {
+        Some(HpkeKey {
+            format: self.hpke_format,
+            key: self.hpke.as_deref()?,
+        })
     }
     fn freshness_expires_at(&self) -> Option<SystemTime> {
         self.expires
@@ -55,6 +61,7 @@ pub(crate) fn record(name: &'static str, clock: &Clock, valid_for: Duration) -> 
         name,
         tls: Some(format!("{name}-tls")),
         hpke: Some(format!("{name}-hpke")),
+        hpke_format: KEY_X25519_HPKE_V1_FORMAT,
         expires: Some(clock() + valid_for),
     }
 }

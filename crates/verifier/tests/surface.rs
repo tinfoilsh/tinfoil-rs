@@ -37,14 +37,15 @@ use tinfoil_verifier::{
     ATTESTATION_V3_FORMAT, ArtifactTrust, ArtifactVerification, BoxError, CRYPTO_MATERIAL_ID_HPKE,
     CRYPTO_MATERIAL_ID_TLS, CRYPTO_MATERIAL_V1_FORMAT, ConfigAuthorizer, ConfigEndorsement,
     ConfigTrust, ConfigVerification, CpuEvidence, CryptoMaterialItem, DEVICE_EVIDENCE_V1_FORMAT,
-    EmbeddedConfig, Error, Expected, ExpectedFacts, KEY_SPKI_FP_SHA256_V1_FORMAT,
-    KEY_SPKI_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, Layer, MeasuredFacts, Measurement, NONCE_SIZE,
+    EmbeddedConfig, Error, Expected, ExpectedFacts, HPKE_KEY_FORMATS,
+    KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_SPKI_V1_FORMAT,
+    KEY_X25519_HPKE_V1_FORMAT, Layer, MeasuredFacts, Measurement, NONCE_SIZE,
     NVIDIA_GPU_EVIDENCE_V1_FORMAT, PUBLIC_REGISTRY_ID, PartialFacts, Pin, Policy, PublicKey,
     REGISTER_SIZE, REPORT_DATA_V1_ALGORITHM, Reference, ReferenceSource, Register,
     RuntimeReference, SEV_SNP_REPORT_V1_FORMAT, SoftwareIdentity, Step, StepStatus,
     TDX_QUOTE_V1_FORMAT, UsageError, VerificationError, VerificationMetadata, VerificationReport,
     VerifiedFacts, Verifier, cert_pubkey_fp, crypto_material_data, hpke_public_key_fp,
-    parse_reference, random_nonce,
+    hpke_public_key_item, parse_reference, random_nonce,
 };
 
 #[test]
@@ -137,6 +138,8 @@ fn every_public_name_is_importable_and_has_its_signature() {
     let _: fn(&VerifiedFacts) -> &Measurement = VerifiedFacts::enclave_measurement;
     let _: fn(&VerifiedFacts) -> Option<&str> = VerifiedFacts::tls_public_key_fp;
     let _: fn(&VerifiedFacts) -> Option<&str> = VerifiedFacts::hpke_public_key;
+    let _: fn(&VerifiedFacts) -> Option<&str> = VerifiedFacts::hpke_public_key_format;
+    let _: fn(&[CryptoMaterialItem]) -> Option<&CryptoMaterialItem> = hpke_public_key_item;
     let _: fn(&VerifiedFacts) -> &[CryptoMaterialItem] = VerifiedFacts::crypto_material;
     let _: for<'a> fn(&'a VerifiedFacts, &str, &str) -> Option<&'a str> =
         VerifiedFacts::crypto_material_data;
@@ -239,7 +242,7 @@ fn every_public_name_is_importable_and_has_its_signature() {
     assert_eq!(nonce.unwrap().len(), 32);
 
     // Constants.
-    let constants: [&str; 12] = [
+    let constants: [&str; 13] = [
         ATTESTATION_V3_FORMAT,
         REPORT_DATA_V1_ALGORITHM,
         CRYPTO_MATERIAL_V1_FORMAT,
@@ -250,10 +253,18 @@ fn every_public_name_is_importable_and_has_its_signature() {
         KEY_SPKI_FP_SHA256_V1_FORMAT,
         KEY_SPKI_V1_FORMAT,
         KEY_X25519_HPKE_V1_FORMAT,
+        KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
         PUBLIC_REGISTRY_ID,
         CRYPTO_MATERIAL_ID_HPKE,
     ];
     assert!(constants.iter().all(|constant| !constant.is_empty()));
+    assert_eq!(
+        HPKE_KEY_FORMATS,
+        [
+            KEY_X25519_HPKE_V1_FORMAT,
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT
+        ]
+    );
     assert_eq!(
         (CRYPTO_MATERIAL_ID_TLS, CRYPTO_MATERIAL_ID_HPKE),
         ("tls", "hpke")

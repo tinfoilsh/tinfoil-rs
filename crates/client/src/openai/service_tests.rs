@@ -2159,6 +2159,7 @@ mod over_tls {
             name: "e",
             tls: Some(leaf_fingerprint(&certificate(&LEAF_A)).unwrap()),
             hpke: None,
+            hpke_format: crate::verifier::KEY_X25519_HPKE_V1_FORMAT,
             expires: Some((tokio_clock())() + HOUR),
         };
         let script = Script::new([Step::Ready(Ok(evidence))]);

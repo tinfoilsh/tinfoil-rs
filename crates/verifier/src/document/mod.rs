@@ -57,8 +57,20 @@ pub const KEY_SPKI_FP_SHA256_V1_FORMAT: &str = "https://tinfoil.sh/key/spki-fp-s
 /// Key format: a complete DER-encoded SubjectPublicKeyInfo. Consumers
 /// validate the key algorithm for their protocol.
 pub const KEY_SPKI_V1_FORMAT: &str = "https://tinfoil.sh/key/spki/v1";
-/// Key format: a raw 32-byte X25519 public key used for HPKE.
+/// Key format: a raw 32-byte X25519 public key used for HPKE, with the KEM
+/// DHKEM(X25519, HKDF-SHA256), `0x0020`.
 pub const KEY_X25519_HPKE_V1_FORMAT: &str = "https://tinfoil.sh/key/x25519-hpke/v1";
+/// Key format: a raw 1216-byte MLKEM768-X25519 (X-Wing) public key used for
+/// HPKE, with the KEM `0x647a`: the 1184-byte ML-KEM-768 encapsulation key
+/// followed by the 32-byte X25519 key.
+pub const KEY_MLKEM768_X25519_HPKE_V1_FORMAT: &str =
+    "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1";
+/// The HPKE key formats that an `hpke` item may carry. The format names the
+/// KEM that a request is sealed with.
+pub const HPKE_KEY_FORMATS: [&str; 2] = [
+    KEY_X25519_HPKE_V1_FORMAT,
+    KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+];
 
 /// The conventional id of the TLS key fingerprint.
 pub const CRYPTO_MATERIAL_ID_TLS: &str = "tls";
@@ -683,15 +695,21 @@ fn parse_crypto_material(
                 item.id
             )));
         }
-        match item.format.as_str() {
-            // The known key formats are exactly 32 bytes.
-            KEY_SPKI_FP_SHA256_V1_FORMAT | KEY_X25519_HPKE_V1_FORMAT => {
+        // The known key formats have an exact size. The ML-KEM key check
+        // of a hybrid key is left to the consumer that seals to it.
+        let known_size = match item.format.as_str() {
+            KEY_SPKI_FP_SHA256_V1_FORMAT | KEY_X25519_HPKE_V1_FORMAT => Some(32),
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT => Some(1216),
+            _ => None,
+        };
+        match known_size {
+            Some(size) => {
                 let name = format!("crypto_material item {:?} data", item.id);
-                canonical::decode_lower_hex(&name, &item.data, 32)?;
+                canonical::decode_lower_hex(&name, &item.data, size)?;
             }
             // Other formats still carry non-empty lowercase hex of whole
             // bytes.
-            _ => {
+            None => {
                 if item.data.is_empty() {
                     return Err(DocumentError::rejected(format!(
                         "crypto_material item {:?} data is empty",

@@ -14,6 +14,8 @@ export CRYPTO_MATERIAL_ID_TLS
 export CRYPTO_MATERIAL_V1_FORMAT
 export CryptoMaterialItem
 export DEVICE_EVIDENCE_V1_FORMAT
+export HPKE_KEY_FORMATS
+export KEY_MLKEM768_X25519_HPKE_V1_FORMAT
 export KEY_SPKI_FP_SHA256_V1_FORMAT
 export KEY_SPKI_V1_FORMAT
 export KEY_X25519_HPKE_V1_FORMAT
@@ -111,6 +113,7 @@ fn VerifiedFacts::crypto_material_data
 fn VerifiedFacts::enclave_measurement
 fn VerifiedFacts::freshness_expires_at
 fn VerifiedFacts::hpke_public_key
+fn VerifiedFacts::hpke_public_key_format
 fn VerifiedFacts::platform
 fn VerifiedFacts::runtime
 fn VerifiedFacts::tls_public_key_fp
@@ -125,6 +128,7 @@ fn Verifier::verify_v3_at
 fn cert_pubkey_fp
 fn crypto_material_data
 fn hpke_public_key_fp
+fn hpke_public_key_item
 fn parse_reference
 struct ArtifactVerification
 struct ConfigAuthorizer

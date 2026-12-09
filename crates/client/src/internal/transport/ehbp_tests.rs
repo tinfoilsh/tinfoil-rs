@@ -13,8 +13,8 @@ use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit};
 use hpke::aead::AesGcm256;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
-use hpke::{Deserializable, Kem as _, OpModeR, Serializable, setup_receiver};
+use hpke::kem::{X25519HkdfSha256, XWing};
+use hpke::{Deserializable, Kem, OpModeR, Serializable, setup_receiver};
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Method, Request, Response, StatusCode, Url};
 use tinfoil_ehbp::Code;
@@ -28,27 +28,45 @@ use crate::internal::enclave::Enclave;
 use crate::internal::fetch::lower_hex;
 use crate::internal::testing::{Record, Script, Step, tokio_clock};
 use crate::internal::transport::{Failure, KeyFailure, Mode, RoundTrip, Transport};
+use crate::verifier::{KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT};
 
-type Kem = X25519HkdfSha256;
-type PrivateKey = <Kem as hpke::Kem>::PrivateKey;
+/// A private key of either KEM that an `hpke` item may name.
+#[derive(Clone)]
+enum PrivateKey {
+    X25519(<X25519HkdfSha256 as Kem>::PrivateKey),
+    Mlkem768X25519(Box<<XWing as Kem>::PrivateKey>),
+}
 
 /// Bounds a wait that a regression would turn into a hang.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 
 // The enclave's side of the protocol.
 
-/// An HPKE key pair.
+/// An HPKE key pair, with the format of its public key.
 #[derive(Clone)]
 pub(crate) struct Key {
     private: PrivateKey,
     pub(crate) public_hex: String,
+    pub(crate) format: &'static str,
 }
 
+/// An X25519 key pair.
 pub(crate) fn key(seed: u8) -> Key {
-    let (private, public) = Kem::derive_keypair(&[seed; 32]);
+    let (private, public) = X25519HkdfSha256::derive_keypair(&[seed; 32]);
     Key {
-        private,
+        private: PrivateKey::X25519(private),
         public_hex: lower_hex(&public.to_bytes()),
+        format: KEY_X25519_HPKE_V1_FORMAT,
+    }
+}
+
+/// An MLKEM768-X25519 key pair.
+pub(crate) fn hybrid_key(seed: u8) -> Key {
+    let (private, public) = XWing::derive_keypair(&[seed; 32]);
+    Key {
+        private: PrivateKey::Mlkem768X25519(Box::new(private)),
+        public_hex: lower_hex(&public.to_bytes()),
+        format: KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
     }
 }
 
@@ -98,10 +116,21 @@ fn open(key: &Key, encapsulated: Option<&str>, wire: &[u8]) -> Opened {
         return Opened::Plain(wire.to_vec());
     };
     let encapsulated = unhex(encapsulated);
-    let encapped = <Kem as hpke::Kem>::EncappedKey::from_bytes(&encapsulated).expect("enc");
-    let Ok(mut context) = setup_receiver::<AesGcm256, HkdfSha256, Kem>(
+    match &key.private {
+        PrivateKey::X25519(private) => open_with::<X25519HkdfSha256>(private, encapsulated, wire),
+        PrivateKey::Mlkem768X25519(private) => open_with::<XWing>(private, encapsulated, wire),
+    }
+}
+
+/// Opens a body sealed to `private` of the KEM `K`. An encapsulated key of
+/// another KEM is a mismatch, as a body sealed to another key is.
+fn open_with<K: Kem>(private: &K::PrivateKey, encapsulated: Vec<u8>, wire: &[u8]) -> Opened {
+    let Ok(encapped) = K::EncappedKey::from_bytes(&encapsulated) else {
+        return Opened::Mismatch;
+    };
+    let Ok(mut context) = setup_receiver::<AesGcm256, HkdfSha256, K>(
         &OpModeR::Base,
-        &key.private,
+        private,
         &encapped,
         tinfoil_ehbp::HPKE_REQUEST_INFO,
     ) else {
@@ -483,11 +512,24 @@ pub(crate) fn mode() -> EhbpMode {
     EhbpMode::new().expect("mode")
 }
 
+/// Evidence that endorses `hpke`, in the MLKEM768-X25519 format when it
+/// has that format's size and in the X25519 format otherwise.
 pub(crate) fn evidence(name: &'static str, hpke: Option<&str>) -> Record {
+    let format = if hpke.is_some_and(|key| key.len() == 2 * 1216) {
+        KEY_MLKEM768_X25519_HPKE_V1_FORMAT
+    } else {
+        KEY_X25519_HPKE_V1_FORMAT
+    };
+    evidence_in(name, format, hpke)
+}
+
+/// Evidence that endorses `hpke` in `format`.
+pub(crate) fn evidence_in(name: &'static str, format: &'static str, hpke: Option<&str>) -> Record {
     Record {
         name,
         tls: Some("tls".to_owned()),
         hpke: hpke.map(str::to_owned),
+        hpke_format: format,
         expires: None,
     }
 }
@@ -496,9 +538,17 @@ fn bind(mode: &EhbpMode, hpke: Option<&str>) -> Result<Arc<dyn RoundTrip>, crate
     mode.bind(&evidence("a", hpke))
 }
 
-/// A transport bound to `key`.
+fn bind_in(
+    mode: &EhbpMode,
+    format: &'static str,
+    hpke: &str,
+) -> Result<Arc<dyn RoundTrip>, crate::Error> {
+    mode.bind(&evidence_in("a", format, Some(hpke)))
+}
+
+/// A transport bound to `key`, in its format.
 fn bound(key: &Key) -> Arc<dyn RoundTrip> {
-    bind(&mode(), Some(&key.public_hex)).expect("bound")
+    bind_in(&mode(), key.format, &key.public_hex).expect("bound")
 }
 
 pub(crate) fn get(url: Url) -> Request {
@@ -605,6 +655,83 @@ fn an_hpke_key_that_is_not_32_bytes_of_hexadecimal_cannot_be_bound() {
             "{bad:?}: {error}"
         );
     }
+}
+
+/// `key`'s public key with its ML-KEM-768 part broken: its first
+/// coefficient is 4095, above the modulus, so that the key fails the
+/// encapsulation key check of FIPS 203 Section 7.2.
+fn unreduced(key: &Key) -> String {
+    let mut bytes = unhex(&key.public_hex);
+    bytes[0] = 0xff;
+    bytes[1] |= 0x0f;
+    lower_hex(&bytes)
+}
+
+#[test]
+fn an_hpke_key_binds_with_the_kem_that_its_format_names() {
+    assert!(bind_in(&mode(), KEY_X25519_HPKE_V1_FORMAT, &key(1).public_hex).is_ok());
+    assert!(
+        bind_in(
+            &mode(),
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+            &hybrid_key(1).public_hex
+        )
+        .is_ok()
+    );
+
+    // A key whose size is not its format's: the verifier refuses such a
+    // document, and the binding refuses it again.
+    for (format, key) in [
+        (KEY_X25519_HPKE_V1_FORMAT, hybrid_key(1).public_hex),
+        (KEY_MLKEM768_X25519_HPKE_V1_FORMAT, key(1).public_hex),
+    ] {
+        let error = bind_in(&mode(), format, &key).err().expect("a mismatch");
+        assert_eq!(error.kind(), ErrorKind::Attestation, "{format}");
+        assert!(error.to_string().contains("size of its format"), "{error}");
+    }
+}
+
+#[test]
+fn an_hpke_key_in_an_unknown_format_cannot_be_bound() {
+    let error = bind_in(
+        &mode(),
+        "https://example.com/key/future/v1",
+        &key(1).public_hex,
+    )
+    .err()
+    .expect("an unknown format");
+    assert_eq!(error.kind(), ErrorKind::Attestation);
+    assert!(error.to_string().contains("unknown format"), "{error}");
+}
+
+#[test]
+fn a_hybrid_key_that_fails_the_ml_kem_key_check_cannot_be_bound() {
+    let error = bind_in(
+        &mode(),
+        KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+        &unreduced(&hybrid_key(1)),
+    )
+    .err()
+    .expect("an invalid ML-KEM key");
+    assert_eq!(error.kind(), ErrorKind::Attestation);
+    assert!(error.to_string().contains("HPKE public key"), "{error}");
+    assert_eq!(code_of(&error), Some(Code::InvalidKeyConfig), "{error}");
+}
+
+#[tokio::test]
+async fn a_hybrid_key_that_fails_the_ml_kem_key_check_sends_nothing() {
+    let held = hybrid_key(1);
+    let server = serve(&held, |_| Reply::ok("unreachable")).await;
+    let clock = tokio_clock();
+    let mut record = evidence("a", Some(&unreduced(&held)));
+    record.expires = Some(clock() + Duration::from_secs(3600));
+    let script = Script::new([Step::Ready(Ok(record))]);
+    let enclave = Enclave::from_source("enclave.example.com", script.source(), None, clock);
+    let Err(error) = Transport::connect(enclave, Arc::new(mode()), true).await else {
+        panic!("connected to a key that fails the ML-KEM key check");
+    };
+    assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
+    assert_eq!((server.seen().len(), server.accepted()), (0, 0));
 }
 
 #[test]
@@ -845,6 +972,47 @@ async fn a_json_body_is_sealed_on_the_wire_and_the_response_is_opened() {
     assert!(!wire.contains("secret"), "the body is readable on the wire");
     // One frame: a length, the body and the 16 bytes of its tag.
     assert_eq!(seen.wire.len(), 4 + secret.len() + 16);
+}
+
+#[tokio::test]
+async fn a_body_is_sealed_with_the_kem_of_the_attested_format_and_not_from_discovery() {
+    // The enclave also advertises an X25519 key in its key discovery; the
+    // client never asks for it.
+    let advertised = key(9);
+    for (key, kem_id, enc_size) in [
+        (key(1), tinfoil_ehbp::KEM_X25519_HKDF_SHA256, 32),
+        (
+            hybrid_key(1),
+            tinfoil_ehbp::KEM_MLKEM768_X25519,
+            tinfoil_ehbp::MLKEM768_X25519_ENC_LENGTH,
+        ),
+    ] {
+        let config = tinfoil_ehbp::ServerIdentity::from_public_key_hex(&advertised.public_hex)
+            .expect("config")
+            .marshal_public_config();
+        let server = serve(&key, move |seen| {
+            if seen.target == tinfoil_ehbp::KEYS_PATH {
+                // Its body is not the binary key config; the client never asks.
+                Reply::ok(&lower_hex(&config)).plaintext()
+            } else {
+                Reply::ok(&format!("opened {}", String::from_utf8_lossy(&seen.body)))
+            }
+        })
+        .await;
+        let transport = bound(&key);
+        let response = transport
+            .round_trip(post(server.url("/v1/chat"), "secret"))
+            .await
+            .expect("a response");
+        assert_eq!(text(response).await, "opened secret", "{kem_id:#06x}");
+
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1, "{kem_id:#06x}: discovery was consulted");
+        assert_eq!(seen[0].target, "/v1/chat");
+        assert!(seen[0].sealed);
+        let enc = seen[0].header("ehbp-encapsulated-key").expect("enc");
+        assert_eq!(enc.len(), 2 * enc_size, "{kem_id:#06x}");
+    }
 }
 
 #[tokio::test]

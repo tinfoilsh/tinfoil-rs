@@ -145,10 +145,10 @@ mod trust;
 
 pub use document::{
     ATTESTATION_V3_FORMAT, CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS,
-    CRYPTO_MATERIAL_V1_FORMAT, CryptoMaterialItem, DEVICE_EVIDENCE_V1_FORMAT,
-    KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_SPKI_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, NONCE_SIZE,
-    NVIDIA_GPU_EVIDENCE_V1_FORMAT, REPORT_DATA_V1_ALGORITHM, SEV_SNP_REPORT_V1_FORMAT,
-    TDX_QUOTE_V1_FORMAT, random_nonce,
+    CRYPTO_MATERIAL_V1_FORMAT, CryptoMaterialItem, DEVICE_EVIDENCE_V1_FORMAT, HPKE_KEY_FORMATS,
+    KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_SPKI_V1_FORMAT,
+    KEY_X25519_HPKE_V1_FORMAT, NONCE_SIZE, NVIDIA_GPU_EVIDENCE_V1_FORMAT, REPORT_DATA_V1_ALGORITHM,
+    SEV_SNP_REPORT_V1_FORMAT, TDX_QUOTE_V1_FORMAT, random_nonce,
 };
 pub use embedded::{EmbeddedConfig, RuntimeReference};
 pub use endorsement::{PUBLIC_REGISTRY_ID, Reference};
@@ -164,7 +164,7 @@ pub use report::{
 };
 pub use verification::{
     ArtifactVerification, ConfigVerification, ReferenceSource, SoftwareIdentity,
-    VerificationMetadata, VerifiedFacts, crypto_material_data,
+    VerificationMetadata, VerifiedFacts, crypto_material_data, hpke_public_key_item,
 };
 pub use verifier::{Pin, Verifier, parse_reference};
 
