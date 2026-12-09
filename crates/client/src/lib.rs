@@ -84,7 +84,9 @@
 //!   so is the order of the parts: the content cannot be forged, altered
 //!   or reordered. Nothing marks the last part, so whoever controls the
 //!   connection can end a sealed response early between two parts, or
-//!   return one with no parts, and the read ends without an error. A
+//!   return a sealed `4xx` or `5xx` response with no parts, and the read
+//!   ends without an error. A sealed `2xx` response is returned only once
+//!   its first part has authenticated. A
 //!   response that is cut inside a part is an error. A caller that needs
 //!   to know that a response is complete checks the response's own
 //!   terminator: that the JSON document is whole, or that the final event
