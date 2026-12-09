@@ -164,8 +164,7 @@
 //! `async_openai`'s realtime API is not offered: it opens WebSocket
 //! connections of its own, which the attested client cannot protect. Nor
 //! is its images API, whose `ImagesResponse::save` downloads image URLs
-//! outside the attested client; no Tinfoil model serves it, and the
-//! `openai-images` feature has no effect. Its
+//! outside the attested client; no Tinfoil model serves it. Its
 //! webhook verification and OpenAPI schema generation make no request and
 //! are not offered either, and neither is its videos API, which
 //! `async_openai` has deprecated.

@@ -45,11 +45,6 @@ openai-content-provenance-checks = ["openai", "async-openai/content-provenance-c
 openai-evals = ["openai", "async-openai/evals"]
 openai-files = ["openai", "async-openai/file"]
 openai-fine-tuning = ["openai", "async-openai/finetuning"]
-# No longer enables async-openai's images API: that API's
-# `ImagesResponse::save` downloads image URLs outside the attested client,
-# and no Tinfoil model serves image generation. Kept only so that manifests
-# that name it still build.
-openai-images = ["openai"]
 openai-models = ["openai", "async-openai/model"]
 openai-moderations = ["openai", "async-openai/moderation"]
 openai-safety = ["openai", "async-openai/safety"]
