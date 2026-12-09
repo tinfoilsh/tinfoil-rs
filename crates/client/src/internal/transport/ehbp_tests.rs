@@ -766,6 +766,19 @@ async fn an_hpke_pq_key_that_fails_the_ml_kem_key_check_sends_nothing_and_does_n
 }
 
 #[test]
+fn an_hpke_pq_key_without_an_hpke_key_cannot_be_bound() {
+    let clock = tokio_clock();
+    let mut record = evidence_with_pq(&key(1), &hybrid_key(2).public_hex, &clock);
+    record.hpke = None;
+    let error = mode().bind(&record).err().expect("refused");
+    assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
+    assert!(
+        error.to_string().contains("endorses no HPKE key"),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_hpke_pq_key_of_the_x25519_size_cannot_be_bound() {
     // The client's checks refuse an `hpke-pq` item in another format
     // before a transport binds; a key of another size is refused here too.

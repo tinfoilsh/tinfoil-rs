@@ -150,7 +150,8 @@ impl<V: Evidence> Mode<V> for EhbpMode {
                  cannot be used; use the TLS transport mode",
             ));
         };
-        // This build always implements MLKEM768-X25519, so the post-quantum
+        // The `hpke` key is required even when the evidence endorses an
+        // `hpke-pq` key. This build always implements MLKEM768-X25519, so the post-quantum
         // key is preferred whenever the document endorses one. A key that
         // fails its checks is an error, never a reason to seal to the
         // other one.

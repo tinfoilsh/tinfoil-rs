@@ -520,13 +520,13 @@ pub(crate) fn check_pin(pin: &Pin) -> Result<(), Error> {
 ///   mode;
 /// - it endorses an `hpke` item in a format other than the
 ///   [`HPKE_KEY_FORMATS`]: X25519 or MLKEM768-X25519 HPKE;
-/// - it endorses no `hpke` item at all, which is required in every
-///   transport mode;
 /// - it endorses an `hpke-pq` item in a format other than MLKEM768-X25519
 ///   HPKE.
 ///
-/// Whether a hybrid key passes the ML-KEM key check is left to the
-/// sealed-body transport, which checks each key that it would seal to.
+/// A document without an `hpke` item passes here, even with an `hpke-pq`
+/// item; the sealed-body transport refuses it when it is asked to bind to
+/// one. Whether a hybrid key passes the ML-KEM key check is also left to
+/// that transport, which checks each key that it would seal to.
 pub(crate) fn validate_transport_keys(facts: &VerifiedFacts) -> Result<(), Error> {
     check_transport_keys(facts.crypto_material(), facts.tls_public_key_fp().is_some())
 }
@@ -545,11 +545,6 @@ fn check_transport_keys(items: &[CryptoMaterialItem], has_tls_key: bool) -> Resu
         )));
     }
     check_key_format(items, CRYPTO_MATERIAL_ID_HPKE, &HPKE_KEY_FORMATS)?;
-    if !items.iter().any(|item| item.id == CRYPTO_MATERIAL_ID_HPKE) {
-        return Err(Error::attestation(format!(
-            "document endorses no {CRYPTO_MATERIAL_ID_HPKE:?} key"
-        )));
-    }
     check_key_format(
         items,
         CRYPTO_MATERIAL_ID_HPKE_PQ,
@@ -1148,6 +1143,11 @@ mod tests {
             let items = [tls.clone(), hpke.clone(), pq.clone(), other.clone()];
             assert!(check_transport_keys(&items, true).is_ok());
         }
+        // A document without an `hpke` item passes, with or without an
+        // `hpke-pq` item: the TLS transport mode needs neither, and the
+        // EHBP mode refuses it when it binds.
+        assert!(check_transport_keys(&[tls.clone(), other.clone()], true).is_ok());
+        assert!(check_transport_keys(&[tls.clone(), pq.clone()], true).is_ok());
 
         let refused = [
             // No TLS key at all.
@@ -1173,18 +1173,6 @@ mod tests {
                 vec![tls.clone(), item(CRYPTO_MATERIAL_ID_HPKE, "y")],
                 true,
                 "item \"hpke\" has format \"y\"",
-            ),
-            // No HPKE key at all, whatever the transport.
-            (
-                vec![tls.clone(), other.clone()],
-                true,
-                "endorses no \"hpke\" key",
-            ),
-            // An `hpke-pq` item alone is no `hpke` key.
-            (
-                vec![tls.clone(), pq.clone()],
-                true,
-                "endorses no \"hpke\" key",
             ),
             // An `hpke-pq` item in the X25519 or an unknown format.
             (
