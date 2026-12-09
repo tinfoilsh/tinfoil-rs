@@ -1,3 +1,14 @@
+# Changes in 0.3.1
+
+The cargo feature `openai-images` no longer turns on async-openai's images
+API, and `client.images()` is gone with it: that API's
+`ImagesResponse::save` downloads image URLs with a plain HTTP client,
+outside the attested client, and no Tinfoil model serves image generation.
+The feature is kept, with no effect, so that a manifest that names it still
+builds. For an enclave that does serve `/v1/images/generations`, send the
+request through `http_client()` with `"response_format": "b64_json"`, so
+that the image comes back in the attested response.
+
 # Migrating from 0.2 to 0.3
 
 Version 0.3 is a rewrite of the SDK around a new attestation format and a new

@@ -702,8 +702,6 @@ mod openai {
         let _ = client.files();
         #[cfg(feature = "openai-fine-tuning")]
         let _ = client.fine_tuning();
-        #[cfg(feature = "openai-images")]
-        let _ = client.images();
         #[cfg(feature = "openai-models")]
         let _ = client.models();
         #[cfg(feature = "openai-moderations")]

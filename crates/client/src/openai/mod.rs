@@ -216,11 +216,10 @@ pub(crate) async fn embed_batch(
 /// Every call of the `async_openai` API goes through the attested client,
 /// streaming and multipart calls included. The API base of the
 /// configuration is replaced with the attested route, so a configuration
-/// that names another host, or `OPENAI_BASE_URL`, has no effect. The one
-/// helper of `async_openai` that makes a request of its own is
-/// `ImagesResponse::save` (feature `openai-images`), which downloads the
-/// URLs of a response with a plain HTTP client: such a download is not
-/// attested.
+/// that names another host, or `OPENAI_BASE_URL`, has no effect.
+/// `async_openai`'s images API is not offered, because its
+/// `ImagesResponse::save` helper downloads the image URLs of a response
+/// with a plain HTTP client, outside the attested client.
 ///
 /// A clone of the dereferenced `async_openai` client that is given another
 /// HTTP client, service or configuration no longer goes through the

@@ -154,7 +154,6 @@
 //! | `openai-evals` | evals and their runs |
 //! | `openai-files` | files |
 //! | `openai-fine-tuning` | fine-tuning jobs |
-//! | `openai-images` | image generation and editing |
 //! | `openai-models` | listing and retrieving models |
 //! | `openai-moderations` | moderations |
 //! | `openai-safety` | safety alerts |
@@ -163,7 +162,10 @@
 //! | `openai-vector-stores` | vector stores |
 //!
 //! `async_openai`'s realtime API is not offered: it opens WebSocket
-//! connections of its own, which the attested client cannot protect. Its
+//! connections of its own, which the attested client cannot protect. Nor
+//! is its images API, whose `ImagesResponse::save` downloads image URLs
+//! outside the attested client; no Tinfoil model serves it, and the
+//! `openai-images` feature has no effect. Its
 //! webhook verification and OpenAPI schema generation make no request and
 //! are not offered either, and neither is its videos API, which
 //! `async_openai` has deprecated.

@@ -31,8 +31,10 @@ openai = [
 # the OpenAI clients and go through the attested HTTP client like the
 # rest. These async-openai features have no counterpart: `realtime` opens
 # WebSocket connections of its own, which the attested client cannot
-# protect; `webhook` verification and `openapi` schema generation make no
-# request; and `video` is deprecated by async-openai.
+# protect; `image` compiles `ImagesResponse::save`, which downloads the
+# image URLs of a response outside the attested client; `webhook`
+# verification and `openapi` schema generation make no request; and
+# `video` is deprecated by async-openai.
 openai-administration = ["openai", "async-openai/administration"]
 openai-batches = ["openai", "async-openai/batch"]
 openai-byot = ["openai", "async-openai/byot"]
@@ -43,7 +45,11 @@ openai-content-provenance-checks = ["openai", "async-openai/content-provenance-c
 openai-evals = ["openai", "async-openai/evals"]
 openai-files = ["openai", "async-openai/file"]
 openai-fine-tuning = ["openai", "async-openai/finetuning"]
-openai-images = ["openai", "async-openai/image"]
+# No longer enables async-openai's images API: that API's
+# `ImagesResponse::save` downloads image URLs outside the attested client,
+# and no Tinfoil model serves image generation. Kept only so that manifests
+# that name it still build.
+openai-images = ["openai"]
 openai-models = ["openai", "async-openai/model"]
 openai-moderations = ["openai", "async-openai/moderation"]
 openai-safety = ["openai", "async-openai/safety"]
@@ -69,7 +75,6 @@ features = [
     "openai-evals",
     "openai-files",
     "openai-fine-tuning",
-    "openai-images",
     "openai-models",
     "openai-moderations",
     "openai-safety",
