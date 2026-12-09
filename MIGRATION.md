@@ -10,8 +10,8 @@ Since 0.3.1, an enclave may also endorse a post-quantum `hpke-pq` key, in the
 `https://tinfoil.sh/key/mlkem768-x25519-hpke/v1` format only, next to its
 required `hpke` key. The EHBP transport mode seals to the `hpke-pq` key when
 the document endorses one, and to the `hpke` key otherwise.
-`hpke_pq_public_key()` returns it, and the measured facts carry its
-fingerprint as `hpke_pq_public_key_fp`. `hpke_public_key()` and
+`hpke_pq_public_key()` returns it, and a rejected report's measured facts
+carry its fingerprint as `hpke_pq_public_key_fp`. `hpke_public_key()` and
 `hpke_public_key_format()` are unchanged. An `hpke-pq` item in any other
 format is an `Attestation` error in both transport modes, and an `hpke-pq` key
 that fails the ML-KEM-768 encapsulation key check is an `Attestation` error
