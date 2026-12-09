@@ -6,6 +6,32 @@ downloads image URLs with a plain HTTP client, outside the attested client,
 and no Tinfoil model serves image generation. A manifest that names
 `openai-images` has to drop it.
 
+Since 0.3.1, an enclave may also endorse a post-quantum `hpke-pq` key, in the
+`https://tinfoil.sh/key/mlkem768-x25519-hpke/v1` format only, next to its
+required `hpke` key. The EHBP transport mode seals to the `hpke-pq` key when
+the document endorses one, and to the `hpke` key otherwise.
+`hpke_pq_public_key()` returns it, and the measured facts carry its
+fingerprint as `hpke_pq_public_key_fp`. `hpke_public_key()` and
+`hpke_public_key_format()` are unchanged. An `hpke-pq` item in any other
+format is an `Attestation` error in both transport modes, and an `hpke-pq` key
+that fails the ML-KEM-768 encapsulation key check is an `Attestation` error
+before anything is sent, without a fallback to the `hpke` key. The EHBP mode
+still refuses a document without an `hpke` item, even when it endorses an
+`hpke-pq` key.
+
+Since 0.3.1, which uses `tinfoil-ehbp` 0.8.0, the EHBP transport mode returns a
+sealed `1xx` or `2xx` response only once the first chunk of its body has
+authenticated. A first chunk that fails to authenticate, a success response
+that ends before any chunk, or a read failure before the first chunk now
+fails the request call, rather than the first body read, with the same error
+kind as before: an `Attestation` error for a protocol failure and a `Network`
+error for a connection failure. A failure in a later chunk still surfaces
+while the body is read. For the OpenAI clients, a sealed `429` or `5xx` whose
+first chunk doesn't authenticate, or whose connection fails before its first
+chunk, is now reported once as that error, rather than being retried by its
+status; one with an empty body, or one that authenticates, is retried as
+before.
+
 # Migrating from 0.2 to 0.3
 
 Version 0.3 is a rewrite of the SDK around a new attestation format and a new
@@ -347,11 +373,6 @@ Since 0.3.0, an enclave's attested HPKE key may be in the
 signature and returns a key in either format, so that it can now return a
 1216-byte key, in 2432 hex characters, rather than a 32-byte one;
 `hpke_public_key_format()` says which format it is in.
-
-An enclave may also endorse a post-quantum `hpke-pq` key, in the
-`https://tinfoil.sh/key/mlkem768-x25519-hpke/v1` format only, which the EHBP
-transport mode prefers. `hpke_pq_public_key()` returns it, and a rejected
-report's measured facts carry its fingerprint as `hpke_pq_public_key_fp`.
 
 ## Errors
 
