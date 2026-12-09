@@ -15,9 +15,10 @@ use crate::internal::transport::base_url::authority_url;
 use crate::internal::{BoxFuture, Clock, fetch};
 use crate::options::{Check, Notify, OnVerificationAttempt, VerificationCheck};
 use crate::verifier::{
-    BoxError, CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS, CryptoMaterialItem,
-    HPKE_KEY_FORMATS, KEY_SPKI_FP_SHA256_V1_FORMAT, NONCE_SIZE, Pin, VerificationReport,
-    VerifiedFacts, Verifier, random_nonce,
+    BoxError, CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_HPKE_PQ, CRYPTO_MATERIAL_ID_TLS,
+    CryptoMaterialItem, HPKE_KEY_FORMATS, KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+    KEY_SPKI_FP_SHA256_V1_FORMAT, NONCE_SIZE, Pin, VerificationReport, VerifiedFacts, Verifier,
+    random_nonce,
 };
 
 /// The pause before the one retry of a failed verification.
@@ -41,6 +42,9 @@ pub(crate) trait Evidence: Clone + Send + Sync + 'static {
     fn tls_public_key_fp(&self) -> Option<&str>;
     /// The endorsed HPKE public key, with its format.
     fn hpke_public_key(&self) -> Option<HpkeKey<'_>>;
+    /// The endorsed post-quantum HPKE public key, in the MLKEM768-X25519
+    /// format.
+    fn hpke_pq_public_key(&self) -> Option<&str>;
     /// When the evidence stops authorizing requests. `None` is evidence
     /// without a deadline, which a client does not accept: it is treated as
     /// expired.
@@ -76,6 +80,10 @@ impl Evidence for VerificationReport {
             format: facts.hpke_public_key_format()?,
             key: facts.hpke_public_key()?,
         })
+    }
+
+    fn hpke_pq_public_key(&self) -> Option<&str> {
+        self.verified_facts()?.hpke_pq_public_key()
     }
 
     fn freshness_expires_at(&self) -> Option<SystemTime> {
@@ -511,10 +519,14 @@ pub(crate) fn check_pin(pin: &Pin) -> Result<(), Error> {
 /// - it endorses no TLS key at all, which is required in every transport
 ///   mode;
 /// - it endorses an `hpke` item in a format other than the
-///   [`HPKE_KEY_FORMATS`]: X25519 or MLKEM768-X25519 HPKE.
+///   [`HPKE_KEY_FORMATS`]: X25519 or MLKEM768-X25519 HPKE;
+/// - it endorses no `hpke` item at all, which is required in every
+///   transport mode;
+/// - it endorses an `hpke-pq` item in a format other than MLKEM768-X25519
+///   HPKE.
 ///
-/// A document without an HPKE key passes here; the sealed-body transport
-/// refuses it when it is asked to bind to one.
+/// Whether a hybrid key passes the ML-KEM key check is left to the
+/// sealed-body transport, which checks each key that it would seal to.
 pub(crate) fn validate_transport_keys(facts: &VerifiedFacts) -> Result<(), Error> {
     check_transport_keys(facts.crypto_material(), facts.tls_public_key_fp().is_some())
 }
@@ -532,7 +544,17 @@ fn check_transport_keys(items: &[CryptoMaterialItem], has_tls_key: bool) -> Resu
             "document endorses no {CRYPTO_MATERIAL_ID_TLS:?} key"
         )));
     }
-    check_key_format(items, CRYPTO_MATERIAL_ID_HPKE, &HPKE_KEY_FORMATS)
+    check_key_format(items, CRYPTO_MATERIAL_ID_HPKE, &HPKE_KEY_FORMATS)?;
+    if !items.iter().any(|item| item.id == CRYPTO_MATERIAL_ID_HPKE) {
+        return Err(Error::attestation(format!(
+            "document endorses no {CRYPTO_MATERIAL_ID_HPKE:?} key"
+        )));
+    }
+    check_key_format(
+        items,
+        CRYPTO_MATERIAL_ID_HPKE_PQ,
+        &[KEY_MLKEM768_X25519_HPKE_V1_FORMAT],
+    )
 }
 
 /// An attestation error for an endorsed `id` item whose format is not one
@@ -681,6 +703,7 @@ mod tests {
             tls: None,
             hpke: None,
             hpke_format: crate::verifier::KEY_X25519_HPKE_V1_FORMAT,
+            hpke_pq: None,
             expires,
         };
         assert!(fresh_at(&with(Some(now + Duration::from_micros(1))), now));
@@ -1114,9 +1137,17 @@ mod tests {
             CRYPTO_MATERIAL_ID_HPKE,
             crate::verifier::KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
         );
-        assert!(check_transport_keys(&[tls.clone(), hybrid, other.clone()], true).is_ok());
-        // A document without an HPKE key passes.
-        assert!(check_transport_keys(&[tls.clone(), other], true).is_ok());
+        assert!(check_transport_keys(&[tls.clone(), hybrid.clone(), other.clone()], true).is_ok());
+        // So does an `hpke-pq` item in the MLKEM768-X25519 format, next to
+        // an `hpke` item in either format.
+        let pq = item(
+            CRYPTO_MATERIAL_ID_HPKE_PQ,
+            crate::verifier::KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+        );
+        for hpke in [&hpke, &hybrid] {
+            let items = [tls.clone(), hpke.clone(), pq.clone(), other.clone()];
+            assert!(check_transport_keys(&items, true).is_ok());
+        }
 
         let refused = [
             // No TLS key at all.
@@ -1142,6 +1173,40 @@ mod tests {
                 vec![tls.clone(), item(CRYPTO_MATERIAL_ID_HPKE, "y")],
                 true,
                 "item \"hpke\" has format \"y\"",
+            ),
+            // No HPKE key at all, whatever the transport.
+            (
+                vec![tls.clone(), other.clone()],
+                true,
+                "endorses no \"hpke\" key",
+            ),
+            // An `hpke-pq` item alone is no `hpke` key.
+            (
+                vec![tls.clone(), pq.clone()],
+                true,
+                "endorses no \"hpke\" key",
+            ),
+            // An `hpke-pq` item in the X25519 or an unknown format.
+            (
+                vec![
+                    tls.clone(),
+                    hpke.clone(),
+                    item(
+                        CRYPTO_MATERIAL_ID_HPKE_PQ,
+                        crate::verifier::KEY_X25519_HPKE_V1_FORMAT,
+                    ),
+                ],
+                true,
+                "item \"hpke-pq\" has format \"https://tinfoil.sh/key/x25519-hpke/v1\"",
+            ),
+            (
+                vec![
+                    tls.clone(),
+                    hpke.clone(),
+                    item(CRYPTO_MATERIAL_ID_HPKE_PQ, "z"),
+                ],
+                true,
+                "item \"hpke-pq\" has format \"z\"",
             ),
         ];
         for (items, has_tls_key, reason) in refused {

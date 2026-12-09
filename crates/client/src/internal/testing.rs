@@ -22,6 +22,8 @@ pub(crate) struct Record {
     pub(crate) hpke: Option<String>,
     /// The format of `hpke`.
     pub(crate) hpke_format: &'static str,
+    /// The post-quantum HPKE key, in the MLKEM768-X25519 format.
+    pub(crate) hpke_pq: Option<String>,
     pub(crate) expires: Option<SystemTime>,
 }
 
@@ -38,6 +40,9 @@ impl Evidence for Record {
             format: self.hpke_format,
             key: self.hpke.as_deref()?,
         })
+    }
+    fn hpke_pq_public_key(&self) -> Option<&str> {
+        self.hpke_pq.as_deref()
     }
     fn freshness_expires_at(&self) -> Option<SystemTime> {
         self.expires
@@ -62,6 +67,7 @@ pub(crate) fn record(name: &'static str, clock: &Clock, valid_for: Duration) -> 
         tls: Some(format!("{name}-tls")),
         hpke: Some(format!("{name}-hpke")),
         hpke_format: KEY_X25519_HPKE_V1_FORMAT,
+        hpke_pq: None,
         expires: Some(clock() + valid_for),
     }
 }

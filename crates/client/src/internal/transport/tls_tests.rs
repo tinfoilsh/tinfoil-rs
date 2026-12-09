@@ -108,6 +108,7 @@ fn evidence(name: &'static str, pinned_leaf: &[u8]) -> Record {
         tls: Some(fingerprint(pinned_leaf)),
         hpke: None,
         hpke_format: crate::verifier::KEY_X25519_HPKE_V1_FORMAT,
+        hpke_pq: None,
         expires: Some((tokio_clock())() + HOUR),
     }
 }
