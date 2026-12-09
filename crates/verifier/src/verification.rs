@@ -198,6 +198,11 @@ impl VerifiedFacts {
     /// item, which includes an `hpke` item in another format.
     /// [`hpke_public_key_format`](Self::hpke_public_key_format) returns its
     /// format.
+    ///
+    /// `None` therefore doesn't mean that the document has no `hpke` item.
+    /// A caller that binds to the key without this crate's clients must
+    /// reject a document whose `hpke` item is in another format, as the
+    /// clients do, rather than treat it as one without an HPKE key.
     pub fn hpke_public_key(&self) -> Option<&str> {
         hpke_public_key_item(&self.crypto_material).map(|item| item.data.as_str())
     }
@@ -214,6 +219,11 @@ impl VerifiedFacts {
     /// hex: the data of the optional `hpke-pq` crypto-material item in the
     /// MLKEM768-X25519 format. `None` when the document endorses no such
     /// item, which includes an `hpke-pq` item in another format.
+    ///
+    /// `None` therefore doesn't mean that the document has no `hpke-pq`
+    /// item. A caller that binds to the key without this crate's clients
+    /// must reject a document whose `hpke-pq` item is in another format, as
+    /// the clients do, rather than fall back to the `hpke` key.
     pub fn hpke_pq_public_key(&self) -> Option<&str> {
         self.crypto_material_data(
             CRYPTO_MATERIAL_ID_HPKE_PQ,

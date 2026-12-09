@@ -1072,14 +1072,17 @@ async fn a_body_is_sealed_with_the_kem_of_the_attested_format_and_not_from_disco
 
 #[tokio::test]
 async fn a_body_is_sealed_to_the_hpke_pq_key_when_the_enclave_endorses_one() {
-    // The enclave endorses an X25519 `hpke` key and a hybrid `hpke-pq` key,
-    // and advertises the X25519 key in its key discovery. The test enclave
-    // holds only the `hpke-pq` key, so a body sealed to anything else would
-    // not open.
-    let (classical, pq) = (key(1), hybrid_key(2));
-    let config = tinfoil_ehbp::ServerIdentity::from_public_key_hex(&classical.public_hex)
-        .expect("config")
-        .marshal_public_config();
+    // The enclave endorses an X25519 `hpke` key and a hybrid `hpke-pq` key.
+    // Its key discovery lists the X25519 key first and then another hybrid
+    // key. The test enclave holds only the `hpke-pq` key, so a body sealed
+    // to anything else would not open.
+    let (classical, pq, advertised) = (key(1), hybrid_key(2), hybrid_key(3));
+    let config_of = |key: &Key| {
+        tinfoil_ehbp::ServerIdentity::from_public_key_hex(&key.public_hex)
+            .expect("config")
+            .marshal_public_config()
+    };
+    let config = [config_of(&classical), config_of(&advertised)].concat();
     let server = serve(&pq, move |seen| {
         if seen.target == tinfoil_ehbp::KEYS_PATH {
             Reply::ok(&lower_hex(&config)).plaintext()

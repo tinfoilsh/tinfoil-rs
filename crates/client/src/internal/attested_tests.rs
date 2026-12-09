@@ -2282,6 +2282,77 @@ mod over_ehbp {
     }
 
     #[tokio::test]
+    async fn a_request_sealed_to_the_hpke_pq_key_never_falls_back_to_the_hpke_key() {
+        // The enclave endorses an X25519 `hpke` key and a hybrid `hpke-pq`
+        // key, but holds only the `hpke` key: it answers each body sealed to
+        // the `hpke-pq` key with the key-configuration problem, a `422`.
+        let (classical, pq) = (key(1), ehbp::hybrid_key(2));
+        let server = serve(&classical, echo).await;
+        let clock = tokio_clock();
+        let dual = |name| {
+            let mut evidence = evidence(name, &classical, &clock);
+            evidence.hpke_pq = Some(pq.public_hex.clone());
+            Step::Ready(Ok(evidence))
+        };
+        let steps = vec![dual("first"), dual("second")];
+        let (script, client) = client_on(&server, steps, clock.clone(), settings()).await;
+
+        let error = soon(
+            post(&client, &url(&client, "v1/chat"))
+                .body("secret")
+                .send(),
+        )
+        .await
+        .expect_err("the enclave refuses every body sealed to the hpke-pq key");
+        // The rejection verified the enclave again, and the retry under the
+        // new verification was sealed to its `hpke-pq` key as well.
+        assert_eq!(script.calls(), 2, "{error}");
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2, "one attempt and one retry: {error}");
+        for attempt in &seen {
+            let enc = attempt.header("ehbp-encapsulated-key").expect("sealed");
+            assert_eq!(enc.len(), 2 * tinfoil_ehbp::MLKEM768_X25519_ENC_LENGTH);
+            assert!(
+                !attempt.sealed,
+                "the server opened a body sealed to the hpke key"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_response_to_the_hpke_pq_key_is_returned_without_sealing_to_the_hpke_key() {
+        // The enclave holds the `hpke-pq` key and answers every request with
+        // a `400`; the response is the answer, and nothing is sent again.
+        let (classical, pq) = (key(1), ehbp::hybrid_key(2));
+        let server = serve(&pq, |_| Reply::ok("bad request").status(400)).await;
+        let clock = tokio_clock();
+        let mut dual = evidence("dual", &classical, &clock);
+        dual.hpke_pq = Some(pq.public_hex.clone());
+        let (script, client) = client_on(
+            &server,
+            vec![Step::Ready(Ok(dual))],
+            clock.clone(),
+            settings(),
+        )
+        .await;
+
+        let response = soon(
+            post(&client, &url(&client, "v1/chat"))
+                .body("secret")
+                .send(),
+        )
+        .await
+        .expect("a response");
+        assert_eq!(response.status(), 400);
+        assert_eq!(soon(response.text()).await.unwrap(), "bad request");
+        assert_eq!(script.calls(), 1);
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1);
+        let enc = seen[0].header("ehbp-encapsulated-key").expect("sealed");
+        assert_eq!(enc.len(), 2 * tinfoil_ehbp::MLKEM768_X25519_ENC_LENGTH);
+    }
+
+    #[tokio::test]
     async fn the_cache_secret_is_sealed_with_the_body() {
         let held = key(1);
         let server = serve(&held, echo).await;

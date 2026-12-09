@@ -151,10 +151,11 @@ impl<V: Evidence> Mode<V> for EhbpMode {
             ));
         };
         // The `hpke` key is required even when the evidence endorses an
-        // `hpke-pq` key. This build always implements MLKEM768-X25519, so the post-quantum
-        // key is preferred whenever the document endorses one. A key that
-        // fails its checks is an error, never a reason to seal to the
-        // other one.
+        // `hpke-pq` key. This build always implements MLKEM768-X25519, so
+        // the post-quantum key is preferred whenever the document endorses
+        // one. A key that fails its checks is an error, never a reason to
+        // seal to the other one, and a binding made after a re-verification
+        // chooses its key by the same rule.
         let identity = match evidence.hpke_pq_public_key() {
             Some(pq) => attested_identity(KEY_MLKEM768_X25519_HPKE_V1_FORMAT, pq)?,
             None => attested_identity(key.format, key.key)?,
