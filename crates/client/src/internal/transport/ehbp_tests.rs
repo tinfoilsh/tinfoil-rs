@@ -1541,15 +1541,15 @@ async fn a_sealed_success_without_any_frame_is_refused() {
             })
         })
         .await;
-        let response = bound(&key)
-            .round_trip(post(server.url("/v1/chat"), "{}"))
-            .await
-            .expect("a response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let error = tokio::time::timeout(PATIENCE, response.bytes())
-            .await
-            .expect("the body ends")
-            .expect_err("no frame authenticated");
+        // The response is held back until a frame authenticates, so the
+        // request fails, and the failure says nothing about the keys.
+        let result = tokio::time::timeout(
+            PATIENCE,
+            bound(&key).round_trip(post(server.url("/v1/chat"), "{}")),
+        )
+        .await
+        .expect("the request ends");
+        let error = ordinary(result, ErrorKind::Attestation);
         assert_eq!(code_of(&error), Some(Code::FramingTruncated), "{error:?}");
     }
 }
@@ -1561,11 +1561,13 @@ async fn a_tampered_first_frame_releases_no_plaintext() {
         Reply::parts(vec![Part::Tampered(b"tampered".to_vec())])
     })
     .await;
-    let response = bound(&key)
+    // The response is held back until its first frame authenticates, so
+    // the request fails before any of it reaches the caller, and the
+    // failure says nothing about the keys.
+    let result = bound(&key)
         .round_trip(post(server.url("/v1/chat"), "{}"))
-        .await
-        .expect("a response");
-    let error = response.bytes().await.expect_err("tampered");
+        .await;
+    let error = ordinary(result, ErrorKind::Attestation);
     assert_eq!(code_of(&error), Some(Code::AeadDecryptFailed), "{error:?}");
 }
 

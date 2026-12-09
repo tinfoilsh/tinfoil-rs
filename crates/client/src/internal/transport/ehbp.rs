@@ -68,11 +68,16 @@ const MAX_PROBLEM_BYTES: usize = 64 * 1024;
 ///   authenticated. Any other response without the nonce, and any response
 ///   with an invalid or repeated one, is an attestation error: its body is
 ///   never returned.
-/// - **Body failures.** A frame that does not authenticate, or a body that
-///   ends inside a frame, fails the read of the response body with a
-///   `reqwest` error whose source is the protocol's error. The frames
-///   before it were authentic and have been delivered; nothing of the
-///   failing frame or after it is.
+/// - **Body failures.** A sealed response is returned only once the first
+///   frame of its body has authenticated (a frame that seals no data
+///   counts). A first frame that does not authenticate, a `1xx` or `2xx`
+///   response that ends before any frame, or a read failure before the
+///   first frame fails the request itself, and nothing of the response is
+///   returned; a sealed `4xx` or `5xx` may carry no frame. A later frame
+///   that does not authenticate, or a body that ends inside a frame, fails
+///   the read of the response body with a `reqwest` error whose source is
+///   the protocol's error. The frames before it were authentic and have
+///   been delivered; nothing of the failing frame or after it is.
 /// - **Rejection.** The enclave answers a body sealed to a key that it
 ///   does not hold with status `422`, the media type
 ///   `application/problem+json` and the protocol's key-configuration

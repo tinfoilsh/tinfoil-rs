@@ -41,9 +41,10 @@ pub enum ErrorKind {
     ///   sealed to the attested key, so nobody else can read it, but the
     ///   error can arise after the sealed request has left: the answer
     ///   says that the enclave does not hold the key, a success response
-    ///   carries no valid proof that the enclave sent it, or a part of
-    ///   the response body does not authenticate while it is read (found
-    ///   with [`Error::from_reqwest`]). None of these says whether the
+    ///   carries no valid proof that the enclave sent it, the first part
+    ///   of the response body does not authenticate before the response
+    ///   is returned, or a later part does not authenticate while it is
+    ///   read (found with [`Error::from_reqwest`]). None of these says whether the
     ///   enclave received the request and acted on it.
     ///
     /// So, in the EHBP mode, do not conclude from an attestation error on
