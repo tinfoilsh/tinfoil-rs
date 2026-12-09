@@ -98,7 +98,7 @@ pub(crate) fn verified(verification: &VerifiedFacts) -> Option<AcceptOutputs> {
         code_measurement: expected(verification.code_measurement()),
         enclave_measurement: measurement(verification.enclave_measurement()),
         tls_public_key_fp: tls_public_key_fp.to_owned(),
-        hpke_public_key: hpke_public_key.data.clone(),
+        hpke_public_key: hpke_public_key.to_owned(),
         ..AcceptOutputs::default()
     })
 }

@@ -113,6 +113,7 @@ fn VerifiedFacts::crypto_material_data
 fn VerifiedFacts::enclave_measurement
 fn VerifiedFacts::freshness_expires_at
 fn VerifiedFacts::hpke_public_key
+fn VerifiedFacts::hpke_public_key_format
 fn VerifiedFacts::platform
 fn VerifiedFacts::runtime
 fn VerifiedFacts::tls_public_key_fp
@@ -126,8 +127,8 @@ fn Verifier::verify_v3
 fn Verifier::verify_v3_at
 fn cert_pubkey_fp
 fn crypto_material_data
-fn hpke_public_key
 fn hpke_public_key_fp
+fn hpke_public_key_item
 fn parse_reference
 struct ArtifactVerification
 struct ConfigAuthorizer

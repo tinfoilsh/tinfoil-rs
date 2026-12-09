@@ -453,7 +453,7 @@ fn compare_facts(
     );
     check(
         "hpke",
-        verified.hpke_public_key().map(|key| key.data.as_str()) == member(facts, "hpke").as_str(),
+        verified.hpke_public_key() == member(facts, "hpke").as_str(),
     );
     let hardware_expiry = hardware_expiry.map(|t| (t.unix_seconds(), t.subsec_nanos()));
     let recorded_expiry = recorded_time(text(facts, "freshness_expires_at"));

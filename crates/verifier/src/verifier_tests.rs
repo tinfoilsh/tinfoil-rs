@@ -1742,15 +1742,16 @@ fn endorsed_keys_are_looked_up_by_exact_id_and_format() {
     ]);
     assert_eq!(other_formats.tls_public_key_fp(), None);
     assert_eq!(other_formats.hpke_public_key(), None);
+    assert_eq!(other_formats.hpke_public_key_format(), None);
     let both = verification(vec![
         item(CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT, "ccdd"),
         item(CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT, "aabb"),
     ]);
     assert_eq!(both.tls_public_key_fp(), Some("aabb"));
-    let key = both.hpke_public_key().unwrap();
+    assert_eq!(both.hpke_public_key(), Some("ccdd"));
     assert_eq!(
-        (key.format.as_str(), key.data.as_str()),
-        (KEY_X25519_HPKE_V1_FORMAT, "ccdd")
+        both.hpke_public_key_format(),
+        Some(KEY_X25519_HPKE_V1_FORMAT)
     );
 
     // The accessor returns a hybrid key too, with its format.
@@ -1759,10 +1760,10 @@ fn endorsed_keys_are_looked_up_by_exact_id_and_format() {
         KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
         "eeff",
     )]);
-    let key = hybrid.hpke_public_key().unwrap();
+    assert_eq!(hybrid.hpke_public_key(), Some("eeff"));
     assert_eq!(
-        (key.format.as_str(), key.data.as_str()),
-        (KEY_MLKEM768_X25519_HPKE_V1_FORMAT, "eeff")
+        hybrid.hpke_public_key_format(),
+        Some(KEY_MLKEM768_X25519_HPKE_V1_FORMAT)
     );
 }
 

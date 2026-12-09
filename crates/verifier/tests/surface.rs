@@ -44,8 +44,8 @@ use tinfoil_verifier::{
     REGISTER_SIZE, REPORT_DATA_V1_ALGORITHM, Reference, ReferenceSource, Register,
     RuntimeReference, SEV_SNP_REPORT_V1_FORMAT, SoftwareIdentity, Step, StepStatus,
     TDX_QUOTE_V1_FORMAT, UsageError, VerificationError, VerificationMetadata, VerificationReport,
-    VerifiedFacts, Verifier, cert_pubkey_fp, crypto_material_data, hpke_public_key,
-    hpke_public_key_fp, parse_reference, random_nonce,
+    VerifiedFacts, Verifier, cert_pubkey_fp, crypto_material_data, hpke_public_key_fp,
+    hpke_public_key_item, parse_reference, random_nonce,
 };
 
 #[test]
@@ -137,8 +137,9 @@ fn every_public_name_is_importable_and_has_its_signature() {
     let _: fn(&VerifiedFacts) -> &Expected = VerifiedFacts::code_measurement;
     let _: fn(&VerifiedFacts) -> &Measurement = VerifiedFacts::enclave_measurement;
     let _: fn(&VerifiedFacts) -> Option<&str> = VerifiedFacts::tls_public_key_fp;
-    let _: fn(&VerifiedFacts) -> Option<&CryptoMaterialItem> = VerifiedFacts::hpke_public_key;
-    let _: fn(&[CryptoMaterialItem]) -> Option<&CryptoMaterialItem> = hpke_public_key;
+    let _: fn(&VerifiedFacts) -> Option<&str> = VerifiedFacts::hpke_public_key;
+    let _: fn(&VerifiedFacts) -> Option<&str> = VerifiedFacts::hpke_public_key_format;
+    let _: fn(&[CryptoMaterialItem]) -> Option<&CryptoMaterialItem> = hpke_public_key_item;
     let _: fn(&VerifiedFacts) -> &[CryptoMaterialItem] = VerifiedFacts::crypto_material;
     let _: for<'a> fn(&'a VerifiedFacts, &str, &str) -> Option<&'a str> =
         VerifiedFacts::crypto_material_data;

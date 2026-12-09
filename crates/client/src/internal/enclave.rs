@@ -71,10 +71,10 @@ impl Evidence for VerificationReport {
     }
 
     fn hpke_public_key(&self) -> Option<HpkeKey<'_>> {
-        let item = self.verified_facts()?.hpke_public_key()?;
+        let facts = self.verified_facts()?;
         Some(HpkeKey {
-            format: &item.format,
-            key: &item.data,
+            format: facts.hpke_public_key_format()?,
+            key: facts.hpke_public_key()?,
         })
     }
 

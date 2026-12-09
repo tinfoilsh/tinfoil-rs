@@ -191,13 +191,22 @@ impl VerifiedFacts {
         self.crypto_material_data(CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT)
     }
 
-    /// The endorsed HPKE public key: the `hpke` crypto-material item in one
-    /// of the [`HPKE_KEY_FORMATS`]. Its `format` names the KEM that a
-    /// request is sealed with, and its `data` is the raw key in lowercase
-    /// hex. `None` when the document endorses no such item, which includes
-    /// an `hpke` item in another format.
-    pub fn hpke_public_key(&self) -> Option<&CryptoMaterialItem> {
-        hpke_public_key(&self.crypto_material)
+    /// The endorsed HPKE public key, the raw key in lowercase hex: the data
+    /// of the `hpke` crypto-material item in one of the
+    /// [`HPKE_KEY_FORMATS`]. `None` when the document endorses no such
+    /// item, which includes an `hpke` item in another format.
+    /// [`hpke_public_key_format`](Self::hpke_public_key_format) returns its
+    /// format.
+    pub fn hpke_public_key(&self) -> Option<&str> {
+        hpke_public_key_item(&self.crypto_material).map(|item| item.data.as_str())
+    }
+
+    /// The format of the endorsed HPKE public key, one of the
+    /// [`HPKE_KEY_FORMATS`], which names the KEM that a request is sealed
+    /// with. `None` exactly when
+    /// [`hpke_public_key`](Self::hpke_public_key) is.
+    pub fn hpke_public_key_format(&self) -> Option<&str> {
+        hpke_public_key_item(&self.crypto_material).map(|item| item.format.as_str())
     }
 
     /// The endorsed key items, which are hash-bound into the quote.
@@ -361,7 +370,7 @@ pub fn crypto_material_data<'a>(
 /// its format is one of the [`HPKE_KEY_FORMATS`]; `None` otherwise.
 ///
 /// It is a free function for the same reason as [`crypto_material_data`].
-pub fn hpke_public_key(items: &[CryptoMaterialItem]) -> Option<&CryptoMaterialItem> {
+pub fn hpke_public_key_item(items: &[CryptoMaterialItem]) -> Option<&CryptoMaterialItem> {
     items.iter().find(|item| {
         item.id == CRYPTO_MATERIAL_ID_HPKE && HPKE_KEY_FORMATS.contains(&item.format.as_str())
     })

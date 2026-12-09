@@ -164,7 +164,7 @@ pub use report::{
 };
 pub use verification::{
     ArtifactVerification, ConfigVerification, ReferenceSource, SoftwareIdentity,
-    VerificationMetadata, VerifiedFacts, crypto_material_data, hpke_public_key,
+    VerificationMetadata, VerifiedFacts, crypto_material_data, hpke_public_key_item,
 };
 pub use verifier::{Pin, Verifier, parse_reference};
 

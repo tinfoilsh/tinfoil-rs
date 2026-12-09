@@ -11,8 +11,8 @@ use crate::error::Layer;
 use crate::measurement::{Expected, Measurement};
 use crate::verification::{
     ArtifactVerification, ConfigVerification, Json, VerificationMetadata, VerifiedFacts,
-    artifact_record, code_measurement_record, config_record, crypto_material_data, hpke_public_key,
-    measurement_record, push_text,
+    artifact_record, code_measurement_record, config_record, crypto_material_data,
+    hpke_public_key_item, measurement_record, push_text,
 };
 
 /// The layers in the order that a report lists their steps.
@@ -392,7 +392,7 @@ impl MeasuredFacts {
                 KEY_SPKI_FP_SHA256_V1_FORMAT,
             )
             .map(str::to_owned),
-            hpke_public_key_fp: hpke_public_key(items)
+            hpke_public_key_fp: hpke_public_key_item(items)
                 .and_then(|key| hpke_public_key_fp(&key.data)),
         }
     }
