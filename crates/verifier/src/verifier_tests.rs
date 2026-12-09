@@ -24,8 +24,8 @@ use crate::verification::{
 };
 use crate::verifier::freshness_expiration;
 use crate::{
-    ArtifactTrust, CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS, ConfigAuthorizer,
-    ConfigEndorsement, ConfigTrust, CryptoMaterialItem, EmbeddedConfig,
+    ArtifactTrust, CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_HPKE_PQ, CRYPTO_MATERIAL_ID_TLS,
+    ConfigAuthorizer, ConfigEndorsement, ConfigTrust, CryptoMaterialItem, EmbeddedConfig,
     KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_SPKI_V1_FORMAT,
     KEY_X25519_HPKE_V1_FORMAT, PUBLIC_REGISTRY_ID, Pin, Policy, PublicKey, RuntimeReference,
     Verifier, crypto_material_data, parse_reference,
@@ -1765,6 +1765,26 @@ fn endorsed_keys_are_looked_up_by_exact_id_and_format() {
         hybrid.hpke_public_key_format(),
         Some(KEY_MLKEM768_X25519_HPKE_V1_FORMAT)
     );
+    assert_eq!(hybrid.hpke_pq_public_key(), None);
+
+    // The post-quantum key is the `hpke-pq` item in the hybrid format only,
+    // and leaves the `hpke` key as it is.
+    let pq = verification(vec![
+        item(CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT, "ccdd"),
+        item(
+            CRYPTO_MATERIAL_ID_HPKE_PQ,
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+            "eeff",
+        ),
+    ]);
+    assert_eq!(pq.hpke_pq_public_key(), Some("eeff"));
+    assert_eq!(pq.hpke_public_key(), Some("ccdd"));
+    assert_eq!(pq.hpke_public_key_format(), Some(KEY_X25519_HPKE_V1_FORMAT));
+    for format in [KEY_X25519_HPKE_V1_FORMAT, FUTURE_FORMAT] {
+        let other = verification(vec![item(CRYPTO_MATERIAL_ID_HPKE_PQ, format, "eeff")]);
+        assert_eq!(other.hpke_pq_public_key(), None, "{format}");
+        assert_eq!(other.hpke_public_key(), None, "{format}");
+    }
 }
 
 #[test]

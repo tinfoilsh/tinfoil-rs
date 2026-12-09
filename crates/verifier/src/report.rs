@@ -6,7 +6,10 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 
 use crate::canonical;
-use crate::document::{CRYPTO_MATERIAL_ID_TLS, CryptoMaterialItem, KEY_SPKI_FP_SHA256_V1_FORMAT};
+use crate::document::{
+    CRYPTO_MATERIAL_ID_HPKE_PQ, CRYPTO_MATERIAL_ID_TLS, CryptoMaterialItem,
+    KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_SPKI_FP_SHA256_V1_FORMAT,
+};
 use crate::error::Layer;
 use crate::measurement::{Expected, Measurement};
 use crate::verification::{
@@ -146,7 +149,8 @@ impl VerificationReport {
     ///   provenance step passed or was skipped, with `config_repo`,
     ///   `artifact`, `config`, `platform`, `code_measurement` and
     ///   `measurement`; and `measured`, once the envelope step passed, with
-    ///   `cpu_measurement`, `tls_public_key_fp` and `hpke_public_key_fp`.
+    ///   `cpu_measurement`, `tls_public_key_fp`, `hpke_public_key_fp` and
+    ///   `hpke_pq_public_key_fp`.
     ///   The key fingerprints are the document's claim, never verified;
     /// - `metadata`: `verified_at`; when its name and version are known,
     ///   `verifier`, with `name` and `version`; and `host`, only in a report
@@ -379,6 +383,11 @@ pub struct MeasuredFacts {
     /// endorses none. It is unverified for the same reason as
     /// [`tls_public_key_fp`](Self::tls_public_key_fp).
     pub hpke_public_key_fp: Option<String>,
+    /// The fingerprint of the post-quantum HPKE public key that the
+    /// document's `hpke-pq` item endorses ([`hpke_public_key_fp`]), never
+    /// the key itself, or `None` when it endorses none. It is unverified for
+    /// the same reason as [`tls_public_key_fp`](Self::tls_public_key_fp).
+    pub hpke_pq_public_key_fp: Option<String>,
 }
 
 impl MeasuredFacts {
@@ -394,6 +403,12 @@ impl MeasuredFacts {
             .map(str::to_owned),
             hpke_public_key_fp: hpke_public_key_item(items)
                 .and_then(|key| hpke_public_key_fp(&key.data)),
+            hpke_pq_public_key_fp: crypto_material_data(
+                items,
+                CRYPTO_MATERIAL_ID_HPKE_PQ,
+                KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+            )
+            .and_then(hpke_public_key_fp),
         }
     }
 
@@ -411,6 +426,11 @@ impl MeasuredFacts {
             &mut members,
             "hpke_public_key_fp",
             self.hpke_public_key_fp.as_deref(),
+        );
+        push_text(
+            &mut members,
+            "hpke_pq_public_key_fp",
+            self.hpke_pq_public_key_fp.as_deref(),
         );
         Json::Object(members)
     }
@@ -543,9 +563,7 @@ impl ReportBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{
-        CRYPTO_MATERIAL_ID_HPKE, KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT,
-    };
+    use crate::document::{CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT};
     use crate::measurement::Register;
 
     fn metadata() -> VerificationMetadata {
@@ -648,6 +666,56 @@ mod tests {
         );
         assert!(hpke_public_key_fp(&hybrid).is_some());
         assert_eq!(measured("https://example.com/future", &x25519), None);
+    }
+
+    fn json(measured: &MeasuredFacts) -> String {
+        let mut out = String::new();
+        measured.record().write(&mut out);
+        out
+    }
+
+    #[test]
+    fn the_hpke_pq_fingerprint_covers_the_hpke_pq_item_in_the_hybrid_format_only() {
+        let x25519 = "ab".repeat(32);
+        let hybrid = "cd".repeat(1216);
+        let pq = "ef".repeat(1216);
+        let item = |id: &str, format: &str, data: &str| CryptoMaterialItem {
+            id: id.to_owned(),
+            format: format.to_owned(),
+            data: data.to_owned(),
+        };
+        let measured = MeasuredFacts::of_keys(&[
+            item(CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT, &x25519),
+            item(
+                CRYPTO_MATERIAL_ID_HPKE_PQ,
+                KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+                &pq,
+            ),
+        ]);
+        assert_eq!(measured.hpke_public_key_fp, hpke_public_key_fp(&x25519));
+        assert_eq!(measured.hpke_pq_public_key_fp, hpke_public_key_fp(&pq));
+        assert!(
+            json(&measured).contains(&format!(
+                r#""hpke_pq_public_key_fp":"{}""#,
+                hpke_public_key_fp(&pq).unwrap()
+            )),
+            "the JSON form holds the fingerprint"
+        );
+
+        // Without the item, or with one in another format, there is none.
+        let without = MeasuredFacts::of_keys(&[item(
+            CRYPTO_MATERIAL_ID_HPKE,
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+            &hybrid,
+        )]);
+        assert_eq!(without.hpke_pq_public_key_fp, None);
+        assert!(!json(&without).contains("hpke_pq_public_key_fp"));
+        let other = MeasuredFacts::of_keys(&[item(
+            CRYPTO_MATERIAL_ID_HPKE_PQ,
+            KEY_X25519_HPKE_V1_FORMAT,
+            &x25519,
+        )]);
+        assert_eq!(other.hpke_pq_public_key_fp, None);
     }
 
     #[test]
