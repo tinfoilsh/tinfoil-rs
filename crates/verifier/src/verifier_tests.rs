@@ -26,9 +26,9 @@ use crate::verifier::freshness_expiration;
 use crate::{
     ArtifactTrust, CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS, ConfigAuthorizer,
     ConfigEndorsement, ConfigTrust, CryptoMaterialItem, EmbeddedConfig,
-    KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_SPKI_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT,
-    PUBLIC_REGISTRY_ID, Pin, Policy, PublicKey, RuntimeReference, Verifier, crypto_material_data,
-    parse_reference,
+    KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_SPKI_V1_FORMAT,
+    KEY_X25519_HPKE_V1_FORMAT, PUBLIC_REGISTRY_ID, Pin, Policy, PublicKey, RuntimeReference,
+    Verifier, crypto_material_data, parse_reference,
 };
 
 const SEVEN_DAYS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -1747,7 +1747,23 @@ fn endorsed_keys_are_looked_up_by_exact_id_and_format() {
         item(CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT, "aabb"),
     ]);
     assert_eq!(both.tls_public_key_fp(), Some("aabb"));
-    assert_eq!(both.hpke_public_key(), Some("ccdd"));
+    let key = both.hpke_public_key().unwrap();
+    assert_eq!(
+        (key.format.as_str(), key.data.as_str()),
+        (KEY_X25519_HPKE_V1_FORMAT, "ccdd")
+    );
+
+    // The accessor returns a hybrid key too, with its format.
+    let hybrid = verification(vec![item(
+        CRYPTO_MATERIAL_ID_HPKE,
+        KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+        "eeff",
+    )]);
+    let key = hybrid.hpke_public_key().unwrap();
+    assert_eq!(
+        (key.format.as_str(), key.data.as_str()),
+        (KEY_MLKEM768_X25519_HPKE_V1_FORMAT, "eeff")
+    );
 }
 
 #[test]

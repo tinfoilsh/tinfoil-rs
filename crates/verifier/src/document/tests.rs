@@ -536,6 +536,108 @@ fn rejects_malformed_key_material() {
     }
 }
 
+/// A crypto material section with the TLS key and one `hpke` item, and
+/// with `extra` items after them.
+fn crypto_material_with_hpke(format: &str, data: &str, extra: &str) -> String {
+    format!(
+        r#"{{"format":"{CRYPTO_MATERIAL_V1_FORMAT}","items":[{{"id":"tls","format":"{KEY_SPKI_FP_SHA256_V1_FORMAT}","data":"{}"}},{{"id":"hpke","format":"{format}","data":"{data}"}}{extra}]}}"#,
+        tls_key(),
+    )
+}
+
+#[test]
+fn accepts_an_hpke_key_in_either_format_at_its_exact_size() {
+    for (format, size) in [
+        (KEY_X25519_HPKE_V1_FORMAT, 32),
+        (KEY_MLKEM768_X25519_HPKE_V1_FORMAT, 1216),
+    ] {
+        let data = "bb".repeat(size);
+        let text = TestDocument::new(&test_nonce())
+            .with_crypto_material(&crypto_material_with_hpke(format, &data, ""))
+            .render();
+        let document = parse_text(&text, &test_nonce()).unwrap();
+        let item = document.crypto_material_item("hpke").unwrap();
+        assert_eq!(
+            (item.format.as_str(), item.data.as_str()),
+            (format, data.as_str())
+        );
+    }
+}
+
+#[test]
+fn rejects_an_hpke_key_of_another_size_than_its_format() {
+    for (name, format, size, want) in [
+        (
+            "x25519 at the hybrid size",
+            KEY_X25519_HPKE_V1_FORMAT,
+            1216,
+            "must be 32 bytes",
+        ),
+        (
+            "x25519 truncated",
+            KEY_X25519_HPKE_V1_FORMAT,
+            31,
+            "must be 32 bytes",
+        ),
+        (
+            "hybrid at the x25519 size",
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+            32,
+            "must be 1216 bytes",
+        ),
+        (
+            "hybrid truncated",
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+            1215,
+            "must be 1216 bytes",
+        ),
+        (
+            "hybrid too long",
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+            1217,
+            "must be 1216 bytes",
+        ),
+        (
+            "hybrid without the x25519 key",
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+            1184,
+            "must be 1216 bytes",
+        ),
+    ] {
+        let section = crypto_material_with_hpke(format, &"bb".repeat(size), "");
+        let text = TestDocument::new(&test_nonce())
+            .with_crypto_material(&section)
+            .render();
+        let error = rejection(&text);
+        assert!(error.contains(want), "{name}: {error}");
+        assert!(error.contains(r#"item "hpke" data"#), "{name}: {error}");
+    }
+}
+
+#[test]
+fn keeps_an_item_of_an_unknown_format_with_any_size() {
+    let future = "https://example.com/key/future/v1";
+    let extra = format!(
+        r#",{{"id":"future","format":"{future}","data":"{}"}}"#,
+        "cc".repeat(5)
+    );
+    let section = crypto_material_with_hpke(
+        KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+        &"bb".repeat(1216),
+        &extra,
+    );
+    let text = TestDocument::new(&test_nonce())
+        .with_crypto_material(&section)
+        .render();
+    let document = parse_text(&text, &test_nonce()).unwrap();
+    let item = document.crypto_material_item("future").unwrap();
+    assert_eq!(
+        (item.format.as_str(), item.data.as_str()),
+        (future, "cc".repeat(5).as_str())
+    );
+    assert_eq!(document.crypto_material_items().len(), 3);
+}
+
 #[test]
 fn rejects_malformed_sections() {
     let crypto = |section: String| {

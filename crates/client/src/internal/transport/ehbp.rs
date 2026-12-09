@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, TRANSFER_ENCODING, UPGRADE};
 use reqwest::{Method, Request, Response, ResponseBuilderExt, StatusCode};
-use tinfoil_ehbp::{Code, ServerIdentity};
+use tinfoil_ehbp::{Code, KEM_MLKEM768_X25519, KEM_X25519_HKDF_SHA256, ServerIdentity};
 
 use crate::error::{Error, ErrorKind};
 use crate::internal::BoxFuture;
@@ -17,6 +17,7 @@ use crate::internal::enclave::Evidence;
 use crate::internal::fetch::{never_proxied, route, tls_builder, tls_builder_with};
 use crate::internal::transport::base_url::is_loopback;
 use crate::internal::transport::{Failure, Mode, RoundTrip};
+use crate::verifier::{KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT};
 
 #[cfg(test)]
 #[path = "ehbp_tests.rs"]
@@ -35,8 +36,11 @@ const MAX_PROBLEM_BYTES: usize = 64 * 1024;
 /// - **Requests.** [`check_request`] lists the requests that are refused
 ///   before any I/O.
 /// - **Binding.** [`bind`](Mode::bind) parses the HPKE key of the evidence
-///   into the protocol's server identity. Evidence without an HPKE key, or
-///   with one that does not parse, is an attestation error.
+///   into the protocol's server identity, with the KEM that the key's
+///   format names: DHKEM(X25519, HKDF-SHA256) or MLKEM768-X25519 (X-Wing).
+///   The enclave's key discovery is never consulted. Evidence without an
+///   HPKE key, or with one in an unknown format, or that does not parse or
+///   fails the ML-KEM key check, is an attestation error.
 /// - **Bodies.** A request body is sealed with a fresh HPKE context for
 ///   each attempt, frame by frame as it is produced, and the response is
 ///   opened frame by frame as it is read: a frame's plaintext is released
@@ -143,21 +147,48 @@ impl<V: Evidence> Mode<V> for EhbpMode {
                  cannot be used; use the TLS transport mode",
             ));
         };
-        let identity = ServerIdentity::from_public_key_hex(key).map_err(|source| {
-            Error::wrap(
-                ErrorKind::Attestation,
-                Context {
-                    what: "failed to parse the attested HPKE public key",
-                    source,
-                },
-            )
-        })?;
+        let identity = attested_identity(key.format, key.key)?;
         Ok(Arc::new(Sealing {
             identity,
             proxied: self.carrier(false)?,
             direct: self.carrier(true)?,
         }))
     }
+}
+
+/// The server identity of an attested HPKE key, sealed with the KEM that
+/// `format` names. Neither the KEM nor the key comes from the enclave's key
+/// discovery. An attestation error when the format is not an HPKE key
+/// format, when the key does not parse, which includes an ML-KEM-768 part
+/// that fails the encapsulation key check of FIPS 203 Section 7.2, or when
+/// its length implies another KEM.
+fn attested_identity(format: &str, key: &str) -> Result<ServerIdentity, Error> {
+    let kem_id = match format {
+        KEY_X25519_HPKE_V1_FORMAT => KEM_X25519_HKDF_SHA256,
+        KEY_MLKEM768_X25519_HPKE_V1_FORMAT => KEM_MLKEM768_X25519,
+        _ => {
+            return Err(Error::attestation(format!(
+                "the attested HPKE public key has the unknown format {format:?}"
+            )));
+        }
+    };
+    // The protocol's library selects the KEM by the key's length, and
+    // checks an MLKEM768-X25519 key's ML-KEM part as it parses it.
+    let identity = ServerIdentity::from_public_key_hex(key).map_err(|source| {
+        Error::wrap(
+            ErrorKind::Attestation,
+            Context {
+                what: "failed to parse the attested HPKE public key",
+                source,
+            },
+        )
+    })?;
+    if identity.kem_id() != kem_id {
+        return Err(Error::attestation(format!(
+            "the attested HPKE public key does not have the size of its format {format:?}"
+        )));
+    }
+    Ok(identity)
 }
 
 /// The request checks of the EHBP mode. Each refusal is a configuration

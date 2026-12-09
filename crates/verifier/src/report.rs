@@ -6,15 +6,12 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 
 use crate::canonical;
-use crate::document::{
-    CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS, CryptoMaterialItem,
-    KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT,
-};
+use crate::document::{CRYPTO_MATERIAL_ID_TLS, CryptoMaterialItem, KEY_SPKI_FP_SHA256_V1_FORMAT};
 use crate::error::Layer;
 use crate::measurement::{Expected, Measurement};
 use crate::verification::{
     ArtifactVerification, ConfigVerification, Json, VerificationMetadata, VerifiedFacts,
-    artifact_record, code_measurement_record, config_record, crypto_material_data,
+    artifact_record, code_measurement_record, config_record, crypto_material_data, hpke_public_key,
     measurement_record, push_text,
 };
 
@@ -395,12 +392,8 @@ impl MeasuredFacts {
                 KEY_SPKI_FP_SHA256_V1_FORMAT,
             )
             .map(str::to_owned),
-            hpke_public_key_fp: crypto_material_data(
-                items,
-                CRYPTO_MATERIAL_ID_HPKE,
-                KEY_X25519_HPKE_V1_FORMAT,
-            )
-            .and_then(hpke_public_key_fp),
+            hpke_public_key_fp: hpke_public_key(items)
+                .and_then(|key| hpke_public_key_fp(&key.data)),
         }
     }
 
@@ -550,6 +543,9 @@ impl ReportBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::document::{
+        CRYPTO_MATERIAL_ID_HPKE, KEY_MLKEM768_X25519_HPKE_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT,
+    };
     use crate::measurement::Register;
 
     fn metadata() -> VerificationMetadata {
@@ -628,6 +624,30 @@ mod tests {
             "a fingerprint, never the key"
         );
         assert_ne!(measured.hpke_public_key_fp.as_deref(), Some(hpke.as_str()));
+    }
+
+    #[test]
+    fn the_hpke_fingerprint_covers_either_hpke_key_format_and_no_other() {
+        let x25519 = "ab".repeat(32);
+        let hybrid = "cd".repeat(1216);
+        let measured = |format: &str, data: &str| {
+            MeasuredFacts::of_keys(&[CryptoMaterialItem {
+                id: CRYPTO_MATERIAL_ID_HPKE.to_owned(),
+                format: format.to_owned(),
+                data: data.to_owned(),
+            }])
+            .hpke_public_key_fp
+        };
+        assert_eq!(
+            measured(KEY_X25519_HPKE_V1_FORMAT, &x25519),
+            hpke_public_key_fp(&x25519)
+        );
+        assert_eq!(
+            measured(KEY_MLKEM768_X25519_HPKE_V1_FORMAT, &hybrid),
+            hpke_public_key_fp(&hybrid)
+        );
+        assert!(hpke_public_key_fp(&hybrid).is_some());
+        assert_eq!(measured("https://example.com/future", &x25519), None);
     }
 
     #[test]

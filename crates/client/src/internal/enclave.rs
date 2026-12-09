@@ -16,7 +16,7 @@ use crate::internal::{BoxFuture, Clock, fetch};
 use crate::options::{Check, Notify, OnVerificationAttempt, VerificationCheck};
 use crate::verifier::{
     BoxError, CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS, CryptoMaterialItem,
-    KEY_SPKI_FP_SHA256_V1_FORMAT, KEY_X25519_HPKE_V1_FORMAT, NONCE_SIZE, Pin, VerificationReport,
+    HPKE_KEY_FORMATS, KEY_SPKI_FP_SHA256_V1_FORMAT, NONCE_SIZE, Pin, VerificationReport,
     VerifiedFacts, Verifier, random_nonce,
 };
 
@@ -39,12 +39,21 @@ pub(crate) trait Evidence: Clone + Send + Sync + 'static {
     fn facts(&self) -> Option<&Self::Facts>;
     /// The endorsed TLS key fingerprint.
     fn tls_public_key_fp(&self) -> Option<&str>;
-    /// The endorsed HPKE public key.
-    fn hpke_public_key(&self) -> Option<&str>;
+    /// The endorsed HPKE public key, with its format.
+    fn hpke_public_key(&self) -> Option<HpkeKey<'_>>;
     /// When the evidence stops authorizing requests. `None` is evidence
     /// without a deadline, which a client does not accept: it is treated as
     /// expired.
     fn freshness_expires_at(&self) -> Option<SystemTime>;
+}
+
+/// An endorsed HPKE public key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HpkeKey<'a> {
+    /// The key format, which names the KEM that requests are sealed with.
+    pub(crate) format: &'a str,
+    /// The raw key, in hex.
+    pub(crate) key: &'a str,
 }
 
 /// The keys and the deadline come from the verified facts alone; a report
@@ -61,8 +70,12 @@ impl Evidence for VerificationReport {
         self.verified_facts()?.tls_public_key_fp()
     }
 
-    fn hpke_public_key(&self) -> Option<&str> {
-        self.verified_facts()?.hpke_public_key()
+    fn hpke_public_key(&self) -> Option<HpkeKey<'_>> {
+        let item = self.verified_facts()?.hpke_public_key()?;
+        Some(HpkeKey {
+            format: &item.format,
+            key: &item.data,
+        })
     }
 
     fn freshness_expires_at(&self) -> Option<SystemTime> {
@@ -497,7 +510,8 @@ pub(crate) fn check_pin(pin: &Pin) -> Result<(), Error> {
 ///   SHA-256 fingerprint;
 /// - it endorses no TLS key at all, which is required in every transport
 ///   mode;
-/// - it endorses an `hpke` item in a format other than X25519 HPKE.
+/// - it endorses an `hpke` item in a format other than the
+///   [`HPKE_KEY_FORMATS`]: X25519 or MLKEM768-X25519 HPKE.
 ///
 /// A document without an HPKE key passes here; the sealed-body transport
 /// refuses it when it is asked to bind to one.
@@ -508,24 +522,28 @@ pub(crate) fn validate_transport_keys(facts: &VerifiedFacts) -> Result<(), Error
 /// The checks of [`validate_transport_keys`], on the endorsed items and on
 /// whether the verification reports a TLS key.
 fn check_transport_keys(items: &[CryptoMaterialItem], has_tls_key: bool) -> Result<(), Error> {
-    check_key_format(items, CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT)?;
+    check_key_format(
+        items,
+        CRYPTO_MATERIAL_ID_TLS,
+        &[KEY_SPKI_FP_SHA256_V1_FORMAT],
+    )?;
     if !has_tls_key {
         return Err(Error::attestation(format!(
             "document endorses no {CRYPTO_MATERIAL_ID_TLS:?} key"
         )));
     }
-    check_key_format(items, CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT)
+    check_key_format(items, CRYPTO_MATERIAL_ID_HPKE, &HPKE_KEY_FORMATS)
 }
 
-/// An attestation error for an endorsed `id` item whose format is not
-/// `format`.
-fn check_key_format(items: &[CryptoMaterialItem], id: &str, format: &str) -> Result<(), Error> {
+/// An attestation error for an endorsed `id` item whose format is not one
+/// of `formats`.
+fn check_key_format(items: &[CryptoMaterialItem], id: &str, formats: &[&str]) -> Result<(), Error> {
     match items
         .iter()
-        .find(|item| item.id == id && item.format != format)
+        .find(|item| item.id == id && !formats.contains(&item.format.as_str()))
     {
         Some(item) => Err(Error::attestation(format!(
-            "crypto_material item {id:?} has format {:?}, want {format:?}",
+            "crypto_material item {id:?} has format {:?}, want one of {formats:?}",
             item.format
         ))),
         None => Ok(()),
@@ -662,6 +680,7 @@ mod tests {
             name: "r",
             tls: None,
             hpke: None,
+            hpke_format: crate::verifier::KEY_X25519_HPKE_V1_FORMAT,
             expires,
         };
         assert!(fresh_at(&with(Some(now + Duration::from_micros(1))), now));
@@ -1082,10 +1101,20 @@ mod tests {
     #[test]
     fn the_transport_keys_must_be_in_the_formats_that_the_transports_bind_to() {
         let tls = item(CRYPTO_MATERIAL_ID_TLS, KEY_SPKI_FP_SHA256_V1_FORMAT);
-        let hpke = item(CRYPTO_MATERIAL_ID_HPKE, KEY_X25519_HPKE_V1_FORMAT);
+        let hpke = item(
+            CRYPTO_MATERIAL_ID_HPKE,
+            crate::verifier::KEY_X25519_HPKE_V1_FORMAT,
+        );
         let other = item("other", "https://example.com/format");
 
         assert!(check_transport_keys(&[tls.clone(), hpke.clone(), other.clone()], true).is_ok());
+        // An HPKE key in the MLKEM768-X25519 format passes too, and so does
+        // an item of an unknown format under another id.
+        let hybrid = item(
+            CRYPTO_MATERIAL_ID_HPKE,
+            crate::verifier::KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+        );
+        assert!(check_transport_keys(&[tls.clone(), hybrid, other.clone()], true).is_ok());
         // A document without an HPKE key passes.
         assert!(check_transport_keys(&[tls.clone(), other], true).is_ok());
 

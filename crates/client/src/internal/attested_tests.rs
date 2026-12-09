@@ -1984,6 +1984,7 @@ mod over_tls {
             name,
             tls: Some(leaf_fingerprint(&certificate(leaf)).unwrap()),
             hpke: None,
+            hpke_format: crate::verifier::KEY_X25519_HPKE_V1_FORMAT,
             expires: Some((tokio_clock())() + HOUR),
         }
     }
