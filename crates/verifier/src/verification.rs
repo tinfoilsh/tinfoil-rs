@@ -4,7 +4,8 @@ use std::fmt;
 use std::time::SystemTime;
 
 use crate::document::{
-    CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_TLS, CryptoMaterialItem, HPKE_KEY_FORMATS,
+    CRYPTO_MATERIAL_ID_HPKE, CRYPTO_MATERIAL_ID_HPKE_PQ, CRYPTO_MATERIAL_ID_TLS,
+    CryptoMaterialItem, HPKE_KEY_FORMATS, KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
     KEY_SPKI_FP_SHA256_V1_FORMAT,
 };
 use crate::instant::Instant;
@@ -197,6 +198,11 @@ impl VerifiedFacts {
     /// item, which includes an `hpke` item in another format.
     /// [`hpke_public_key_format`](Self::hpke_public_key_format) returns its
     /// format.
+    ///
+    /// `None` therefore doesn't mean that the document has no `hpke` item.
+    /// A caller that binds to the key without this crate's clients must
+    /// reject a document whose `hpke` item is in another format, as the
+    /// clients do, rather than treat it as one without an HPKE key.
     pub fn hpke_public_key(&self) -> Option<&str> {
         hpke_public_key_item(&self.crypto_material).map(|item| item.data.as_str())
     }
@@ -207,6 +213,22 @@ impl VerifiedFacts {
     /// [`hpke_public_key`](Self::hpke_public_key) is.
     pub fn hpke_public_key_format(&self) -> Option<&str> {
         hpke_public_key_item(&self.crypto_material).map(|item| item.format.as_str())
+    }
+
+    /// The endorsed post-quantum HPKE public key, the raw key in lowercase
+    /// hex: the data of the optional `hpke-pq` crypto-material item in the
+    /// MLKEM768-X25519 format. `None` when the document endorses no such
+    /// item, which includes an `hpke-pq` item in another format.
+    ///
+    /// `None` therefore doesn't mean that the document has no `hpke-pq`
+    /// item. A caller that binds to the key without this crate's clients
+    /// must reject a document whose `hpke-pq` item is in another format, as
+    /// the clients do, rather than fall back to the `hpke` key.
+    pub fn hpke_pq_public_key(&self) -> Option<&str> {
+        self.crypto_material_data(
+            CRYPTO_MATERIAL_ID_HPKE_PQ,
+            KEY_MLKEM768_X25519_HPKE_V1_FORMAT,
+        )
     }
 
     /// The endorsed key items, which are hash-bound into the quote.

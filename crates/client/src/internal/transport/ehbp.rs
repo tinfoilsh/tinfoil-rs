@@ -35,12 +35,15 @@ const MAX_PROBLEM_BYTES: usize = 64 * 1024;
 ///
 /// - **Requests.** [`check_request`] lists the requests that are refused
 ///   before any I/O.
-/// - **Binding.** [`bind`](Mode::bind) parses the HPKE key of the evidence
-///   into the protocol's server identity, with the KEM that the key's
-///   format names: DHKEM(X25519, HKDF-SHA256) or MLKEM768-X25519 (X-Wing).
-///   The enclave's key discovery is never consulted. Evidence without an
-///   HPKE key, or with one in an unknown format, or that does not parse or
-///   fails the ML-KEM key check, is an attestation error.
+/// - **Binding.** [`bind`](Mode::bind) parses an HPKE key of the evidence
+///   into the protocol's server identity: the post-quantum `hpke-pq` key
+///   when the evidence endorses one, and otherwise the `hpke` key, with the
+///   KEM that its format names: DHKEM(X25519, HKDF-SHA256) or
+///   MLKEM768-X25519 (X-Wing). The enclave's key discovery is never
+///   consulted. Evidence without an `hpke` key, or with a chosen key in an
+///   unknown format, or that does not parse or fails the ML-KEM key check,
+///   is an attestation error; a failed `hpke-pq` key never falls back to
+///   the `hpke` key.
 /// - **Bodies.** A request body is sealed with a fresh HPKE context for
 ///   each attempt, frame by frame as it is produced, and the response is
 ///   opened frame by frame as it is read: a frame's plaintext is released
@@ -147,7 +150,16 @@ impl<V: Evidence> Mode<V> for EhbpMode {
                  cannot be used; use the TLS transport mode",
             ));
         };
-        let identity = attested_identity(key.format, key.key)?;
+        // The `hpke` key is required even when the evidence endorses an
+        // `hpke-pq` key. This build always implements MLKEM768-X25519, so
+        // the post-quantum key is preferred whenever the document endorses
+        // one. A key that fails its checks is an error, never a reason to
+        // seal to the other one, and a binding made after a re-verification
+        // chooses its key by the same rule.
+        let identity = match evidence.hpke_pq_public_key() {
+            Some(pq) => attested_identity(KEY_MLKEM768_X25519_HPKE_V1_FORMAT, pq)?,
+            None => attested_identity(key.format, key.key)?,
+        };
         Ok(Arc::new(Sealing {
             identity,
             proxied: self.carrier(false)?,

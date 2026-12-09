@@ -10,6 +10,7 @@ enum ReferenceSource
 enum StepStatus
 export ATTESTATION_V3_FORMAT
 export CRYPTO_MATERIAL_ID_HPKE
+export CRYPTO_MATERIAL_ID_HPKE_PQ
 export CRYPTO_MATERIAL_ID_TLS
 export CRYPTO_MATERIAL_V1_FORMAT
 export CryptoMaterialItem
@@ -49,6 +50,7 @@ field ExpectedFacts.config_repo
 field ExpectedFacts.measurement
 field ExpectedFacts.platform
 field MeasuredFacts.cpu
+field MeasuredFacts.hpke_pq_public_key_fp
 field MeasuredFacts.hpke_public_key_fp
 field MeasuredFacts.tls_public_key_fp
 field PartialFacts.expected
@@ -112,6 +114,7 @@ fn VerifiedFacts::crypto_material
 fn VerifiedFacts::crypto_material_data
 fn VerifiedFacts::enclave_measurement
 fn VerifiedFacts::freshness_expires_at
+fn VerifiedFacts::hpke_pq_public_key
 fn VerifiedFacts::hpke_public_key
 fn VerifiedFacts::hpke_public_key_format
 fn VerifiedFacts::platform

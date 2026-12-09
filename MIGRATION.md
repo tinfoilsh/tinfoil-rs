@@ -340,6 +340,11 @@ signature and returns a key in either format, so that it can now return a
 1216-byte key, in 2432 hex characters, rather than a 32-byte one;
 `hpke_public_key_format()` says which format it is in.
 
+An enclave may also endorse a post-quantum `hpke-pq` key, in the
+`https://tinfoil.sh/key/mlkem768-x25519-hpke/v1` format only, which the EHBP
+transport mode prefers. `hpke_pq_public_key()` returns it, and a rejected
+report's measured facts carry its fingerprint as `hpke_pq_public_key_fp`.
+
 ## Errors
 
 `tinfoil::Error` is now a struct with a kind, not an enum:

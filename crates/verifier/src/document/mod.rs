@@ -74,8 +74,13 @@ pub const HPKE_KEY_FORMATS: [&str; 2] = [
 
 /// The conventional id of the TLS key fingerprint.
 pub const CRYPTO_MATERIAL_ID_TLS: &str = "tls";
-/// The conventional id of the HPKE public key.
+/// The conventional id of the HPKE public key, which every document that a
+/// client binds to carries, in one of the [`HPKE_KEY_FORMATS`].
 pub const CRYPTO_MATERIAL_ID_HPKE: &str = "hpke";
+/// The conventional id of the optional post-quantum HPKE public key, in the
+/// [`KEY_MLKEM768_X25519_HPKE_V1_FORMAT`] only. A consumer that can use
+/// MLKEM768-X25519 prefers it to the [`CRYPTO_MATERIAL_ID_HPKE`] key.
+pub const CRYPTO_MATERIAL_ID_HPKE_PQ: &str = "hpke-pq";
 
 /// The size in bytes of a challenge nonce.
 pub const NONCE_SIZE: usize = 32;

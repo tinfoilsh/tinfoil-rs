@@ -530,6 +530,7 @@ pub(crate) fn evidence_in(name: &'static str, format: &'static str, hpke: Option
         tls: Some("tls".to_owned()),
         hpke: hpke.map(str::to_owned),
         hpke_format: format,
+        hpke_pq: None,
         expires: None,
     }
 }
@@ -732,6 +733,60 @@ async fn a_hybrid_key_that_fails_the_ml_kem_key_check_sends_nothing() {
     };
     assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
     assert_eq!((server.seen().len(), server.accepted()), (0, 0));
+}
+
+/// Evidence that endorses an X25519 `hpke` key and a post-quantum
+/// `hpke-pq` key, valid for an hour on `clock`.
+fn evidence_with_pq(hpke: &Key, pq: &str, clock: &crate::internal::Clock) -> Record {
+    let mut record = evidence("a", Some(&hpke.public_hex));
+    record.hpke_pq = Some(pq.to_owned());
+    record.expires = Some(clock() + Duration::from_secs(3600));
+    record
+}
+
+#[tokio::test]
+async fn an_hpke_pq_key_that_fails_the_ml_kem_key_check_sends_nothing_and_does_not_fall_back() {
+    // The enclave holds the `hpke` key, so a fallback to it would reach the
+    // application.
+    let (classical, pq) = (key(1), hybrid_key(2));
+    let server = serve(&classical, |_| Reply::ok("fell back")).await;
+    let clock = tokio_clock();
+    let record = evidence_with_pq(&classical, &unreduced(&pq), &clock);
+    let error = mode().bind(&record).err().expect("refused");
+    assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
+    assert_eq!(code_of(&error), Some(Code::InvalidKeyConfig), "{error}");
+
+    let script = Script::new([Step::Ready(Ok(record))]);
+    let enclave = Enclave::from_source("enclave.example.com", script.source(), None, clock);
+    let Err(error) = Transport::connect(enclave, Arc::new(mode()), true).await else {
+        panic!("connected to an hpke-pq key that fails the ML-KEM key check");
+    };
+    assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
+    assert_eq!((server.seen().len(), server.accepted()), (0, 0));
+}
+
+#[test]
+fn an_hpke_pq_key_without_an_hpke_key_cannot_be_bound() {
+    let clock = tokio_clock();
+    let mut record = evidence_with_pq(&key(1), &hybrid_key(2).public_hex, &clock);
+    record.hpke = None;
+    let error = mode().bind(&record).err().expect("refused");
+    assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
+    assert!(
+        error.to_string().contains("endorses no HPKE key"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_hpke_pq_key_of_the_x25519_size_cannot_be_bound() {
+    // The client's checks refuse an `hpke-pq` item in another format
+    // before a transport binds; a key of another size is refused here too.
+    let clock = tokio_clock();
+    let record = evidence_with_pq(&key(1), &key(2).public_hex, &clock);
+    let error = mode().bind(&record).err().expect("refused");
+    assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
+    assert!(error.to_string().contains("size of its format"), "{error}");
 }
 
 #[test]
@@ -1013,6 +1068,44 @@ async fn a_body_is_sealed_with_the_kem_of_the_attested_format_and_not_from_disco
         let enc = seen[0].header("ehbp-encapsulated-key").expect("enc");
         assert_eq!(enc.len(), 2 * enc_size, "{kem_id:#06x}");
     }
+}
+
+#[tokio::test]
+async fn a_body_is_sealed_to_the_hpke_pq_key_when_the_enclave_endorses_one() {
+    // The enclave endorses an X25519 `hpke` key and a hybrid `hpke-pq` key.
+    // Its key discovery lists the X25519 key first and then another hybrid
+    // key. The test enclave holds only the `hpke-pq` key, so a body sealed
+    // to anything else would not open.
+    let (classical, pq, advertised) = (key(1), hybrid_key(2), hybrid_key(3));
+    let config_of = |key: &Key| {
+        tinfoil_ehbp::ServerIdentity::from_public_key_hex(&key.public_hex)
+            .expect("config")
+            .marshal_public_config()
+    };
+    let config = [config_of(&classical), config_of(&advertised)].concat();
+    let server = serve(&pq, move |seen| {
+        if seen.target == tinfoil_ehbp::KEYS_PATH {
+            Reply::ok(&lower_hex(&config)).plaintext()
+        } else {
+            Reply::ok(&format!("opened {}", String::from_utf8_lossy(&seen.body)))
+        }
+    })
+    .await;
+    let clock = tokio_clock();
+    let transport = mode()
+        .bind(&evidence_with_pq(&classical, &pq.public_hex, &clock))
+        .expect("bound");
+    let response = transport
+        .round_trip(post(server.url("/v1/chat"), "secret"))
+        .await
+        .expect("a response");
+    assert_eq!(text(response).await, "opened secret");
+
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1, "discovery was consulted");
+    assert!(seen[0].sealed);
+    let enc = seen[0].header("ehbp-encapsulated-key").expect("enc");
+    assert_eq!(enc.len(), 2 * tinfoil_ehbp::MLKEM768_X25519_ENC_LENGTH);
 }
 
 #[tokio::test]
