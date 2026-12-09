@@ -463,9 +463,11 @@ and to an HTTPS forward proxy, offer TLS 1.3 only and the hybrid post-quantum
 key exchange groups `X25519MLKEM768` and `SecP256r1MLKEM768`, with no
 classical fallback. Against an enclave, or a proxy on the pinned path, that
 accepts neither TLS 1.3 nor one of these groups, the handshake now fails
-with a `Network` error, and nothing is sent. Every other connection, such
-as the attestation fetches, router discovery, relays and the EHBP requests,
-still accepts TLS 1.2 and a classical group. The README's section on the TLS
+with a `Network` error, and nothing is sent. Every other connection that
+the client opens itself, such as the attestation fetches, router discovery,
+relays and the EHBP requests, still accepts TLS 1.2 and a classical group; a
+`fetch_attestation` or `fetch_router_attestation` closure opens its own
+connections, with its own TLS settings. The README's section on the TLS
 version and key exchange gives the details.
 
 ### Prompt cache secret
