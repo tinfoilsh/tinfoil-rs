@@ -484,7 +484,7 @@ fn rejects_an_unknown_report_data_algorithm() {
     let tampered = replace_once(
         &text,
         REPORT_DATA_V1_ALGORITHM,
-        "https://tinfoil.sh/report-data/v2",
+        "https://tinfoil.sh/report-data/v9",
     );
     assert!(rejection(&tampered).contains("report_data_algorithm"));
 }
@@ -1373,6 +1373,170 @@ fn container_provenance_is_keyed_by_image_digest() {
         let error = rejection(&text);
         assert!(error.contains(want), "{name}: {error}");
     }
+}
+
+// ---- timestamped documents
+
+/// 2026-12-12T01:02:03Z as `challenge.issued_at`.
+const ISSUED_AT: &str = "000000006b1c9d0b";
+
+/// The bytes that stand where the nonce does for `issued_at`.
+fn time32(issued_at: &str) -> Vec<u8> {
+    [&[0; 24][..], &unhex(issued_at)].concat()
+}
+
+/// A timestamped document for `issued_at` and the report data that it
+/// binds, derived here without the parser's label and padding.
+fn timestamped(issued_at: &str) -> (String, [u8; REPORT_DATA_SIZE]) {
+    let built = TestDocument::new(&time32(issued_at));
+    let digest = Sha256::digest(
+        [
+            b"https://tinfoil.sh/report-data/v2",
+            &built.nonce[..],
+            &Sha256::digest(&built.crypto_material),
+            &Sha256::digest(&built.device_evidence),
+        ]
+        .concat(),
+    );
+    let mut report_data = [0; REPORT_DATA_SIZE];
+    report_data[..32].copy_from_slice(&digest);
+    let text = replace_once(
+        &built.render(),
+        &format!(r#""nonce":"{}""#, hex(&built.nonce)),
+        &format!(r#""issued_at":"{issued_at}""#),
+    );
+    let text = replace_once(&text, &hex(&built.report_data()), &hex(&report_data));
+    let text = replace_once(&text, "report-data/v1", "report-data/v2");
+    (text, report_data)
+}
+
+fn timestamped_rejection(text: &str) -> String {
+    parse_timestamped(text.as_bytes()).unwrap_err().to_string()
+}
+
+#[test]
+fn parses_a_timestamped_document() {
+    let (text, report_data) = timestamped(ISSUED_AT);
+    assert!(!text.contains(r#""nonce""#));
+    let document = parse_timestamped(text.as_bytes()).unwrap();
+    assert_eq!(document.expected_report_data(), Some(report_data));
+    let issued_at = document.issued_at().unwrap();
+    assert_eq!(issued_at.to_rfc3339(), "2026-12-12T01:02:03Z");
+
+    // The structural decode checks no binding, so it gives no time.
+    let decoded = decode(text.as_bytes()).unwrap();
+    assert_eq!(decoded.issued_at(), None);
+    assert_eq!(decoded.expected_report_data(), None);
+
+    // The first and the last second that a document may carry.
+    for (issued_at, want) in [
+        ("0000000000000000", "1970-01-01T00:00:00Z"),
+        ("0000003afff4417f", "9999-12-31T23:59:59Z"),
+    ] {
+        let document = parse_timestamped(timestamped(issued_at).0.as_bytes()).unwrap();
+        assert_eq!(document.issued_at().unwrap().to_rfc3339(), want);
+    }
+}
+
+#[test]
+fn nonce_and_timestamped_documents_do_not_pass_for_each_other() {
+    let (timestamped, _) = timestamped(ISSUED_AT);
+    // A nonce document for the very bytes that stand for the time.
+    let nonce = time32(ISSUED_AT);
+    let challenged = TestDocument::new(&nonce).render();
+    let document = parse_text(&challenged, &nonce).unwrap();
+    assert_eq!(document.issued_at(), None);
+
+    let error = parse_text(&timestamped, &nonce).unwrap_err();
+    assert!(error.to_string().contains("answers no nonce"), "{error}");
+    let error = timestamped_rejection(&challenged);
+    assert!(error.contains("carries no challenge.issued_at"), "{error}");
+
+    // Relabeled as the other kind, each still carries its own report data.
+    let nonce_member = format!(r#""nonce":"{}""#, hex(&nonce));
+    let time_member = format!(r#""issued_at":"{ISSUED_AT}""#);
+    let relabeled = replace_once(&challenged, &nonce_member, &time_member);
+    let relabeled = replace_once(&relabeled, "report-data/v1", "report-data/v2");
+    let error = timestamped_rejection(&relabeled);
+    assert!(error.contains("report_data does not match"), "{error}");
+    let relabeled = replace_once(&timestamped, &time_member, &nonce_member);
+    let relabeled = replace_once(&relabeled, "report-data/v2", "report-data/v1");
+    let error = parse_text(&relabeled, &nonce).unwrap_err();
+    assert!(
+        error.to_string().contains("report_data does not match"),
+        "{error}"
+    );
+}
+
+#[test]
+fn rejects_a_timestamped_document_with_another_or_a_malformed_time() {
+    let (text, _) = timestamped(ISSUED_AT);
+    let value = format!(r#""{ISSUED_AT}""#);
+    for (new, want) in [
+        // The next second, which the report data does not bind.
+        (r#""000000006b1c9d0c""#, "report_data does not match"),
+        // The same time in another form.
+        (r#""0000006b1c9d0b""#, "issued_at must be 8 bytes"),
+        (r#""00000000006b1c9d0b""#, "issued_at must be 8 bytes"),
+        (r#""000000006B1C9D0B""#, "issued_at is not lowercase hex"),
+        ("1797037323", "issued_at: cannot decode JSON number"),
+        (r#""000000006b1c9d0g""#, "issued_at is not lowercase hex"),
+    ] {
+        let error = timestamped_rejection(&replace_once(&text, &value, new));
+        assert!(error.contains(want), "{new}: {error}");
+    }
+    let member = format!(r#""issued_at":{value},"#);
+    let error = timestamped_rejection(&replace_once(&text, &member, ""));
+    assert!(error.contains("issued_at must be 8 bytes"), "{error}");
+
+    // A time beyond year 9999 is rejected even though the document binds it.
+    for issued_at in ["0000003afff44180", "8000000000000000", "ffffffffffffffff"] {
+        let error = timestamped_rejection(&timestamped(issued_at).0);
+        assert!(error.contains("out of range"), "{issued_at}: {error}");
+    }
+}
+
+#[test]
+fn a_challenge_member_that_is_null_or_empty_is_present() {
+    let (timestamped, _) = timestamped(ISSUED_AT);
+    let challenged = TestDocument::new(&test_nonce()).render();
+    let with = |text: &str, member: &str| {
+        replace_once(
+            text,
+            r#""challenge":{"#,
+            &format!(r#""challenge":{{{member},"#),
+        )
+    };
+    let nonce = format!(r#""{}""#, hex(&test_nonce()));
+    for value in ["null", r#""""#, &nonce] {
+        let error = timestamped_rejection(&with(&timestamped, &format!(r#""nonce":{value}"#)));
+        assert!(
+            error.contains("takes no challenge.nonce"),
+            "{value}: {error}"
+        );
+    }
+    let issued_at = format!(r#""{ISSUED_AT}""#);
+    for value in ["null", r#""""#, &issued_at] {
+        let error = rejection(&with(&challenged, &format!(r#""issued_at":{value}"#)));
+        assert!(
+            error.contains("challenge.issued_at needs"),
+            "{value}: {error}"
+        );
+    }
+
+    // Each member alone, under the algorithm of the other kind.
+    let error = timestamped_rejection(&replace_once(
+        &timestamped,
+        "report-data/v2",
+        "report-data/v1",
+    ));
+    assert!(error.contains("challenge.issued_at needs"), "{error}");
+    let error = rejection(&replace_once(
+        &challenged,
+        "report-data/v1",
+        "report-data/v2",
+    ));
+    assert!(error.contains("takes no challenge.nonce"), "{error}");
 }
 
 // ---- recorded documents

@@ -16,6 +16,10 @@
 //! The hashes cover the exact decoded section bytes, which are never
 //! re-serialized.
 //!
+//! A timestamped document carries `challenge.issued_at`, 8 bytes of hex, in
+//! place of a nonce: its report data uses [`REPORT_DATA_V2_ALGORITHM`] and
+//! that time, zero-padded on the left, where the nonce stands.
+//!
 //! Parsing authenticates nothing by itself: the CPU quote must prove that the
 //! hardware bound the recomputed report data before any part of the document
 //! is trusted.
@@ -28,6 +32,7 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 
 use crate::canonical::{self, CanonicalError};
+use crate::instant::Instant;
 use crate::json::decode::{self, DecodeError};
 use crate::json::{self, Value};
 use collateral::{
@@ -39,6 +44,8 @@ pub const ATTESTATION_V3_FORMAT: &str = "https://tinfoil.sh/predicate/attestatio
 
 /// The report-data derivation described in the module documentation.
 pub const REPORT_DATA_V1_ALGORITHM: &str = "https://tinfoil.sh/report-data/v1";
+/// The report-data derivation of a timestamped document.
+pub const REPORT_DATA_V2_ALGORITHM: &str = "https://tinfoil.sh/report-data/v2";
 
 /// Format of the `crypto_material` section.
 pub const CRYPTO_MATERIAL_V1_FORMAT: &str = "https://tinfoil.sh/crypto-material/v1";
@@ -84,6 +91,10 @@ pub const CRYPTO_MATERIAL_ID_HPKE_PQ: &str = "hpke-pq";
 
 /// The size in bytes of a challenge nonce.
 pub const NONCE_SIZE: usize = 32;
+
+/// The size in bytes of `challenge.issued_at`: seconds since the Unix epoch,
+/// big-endian.
+const ISSUED_AT_SIZE: usize = 8;
 
 /// The size in bytes of the report data that a CPU quote binds.
 pub const REPORT_DATA_SIZE: usize = 64;
@@ -174,10 +185,13 @@ pub struct DeviceEvidenceItem {
     pub evidence: Option<Value>,
 }
 
-/// The challenge that binds a document to a verifier-chosen nonce.
+/// The challenge that binds a document to a verifier-chosen nonce or to the
+/// attester's time. A member that is `null` or empty is carried: only an
+/// absent one is `None`.
 #[derive(Debug, Default)]
 struct Challenge {
-    nonce: String,
+    nonce: Option<String>,
+    issued_at: Option<String>,
     report_data: String,
     report_data_algorithm: String,
 }
@@ -233,12 +247,30 @@ pub struct Document {
     /// The recomputed report data, once the challenge has been checked
     /// against the caller's nonce.
     report_data: Option<[u8; REPORT_DATA_SIZE]>,
+    /// The time of a timestamped document, once its challenge has been
+    /// checked.
+    issued_at: Option<Instant>,
 }
 
 /// Derives the report data: SHA-256 over the algorithm URI, as a
 /// domain-separation label, followed by the three 32-byte inputs in order;
 /// the upper half is zero.
 pub fn compute_report_data(
+    nonce: &[u8],
+    crypto_material_hash: &[u8],
+    device_evidence_hash: &[u8],
+) -> Result<[u8; REPORT_DATA_SIZE], DocumentError> {
+    derive_report_data(
+        REPORT_DATA_V1_ALGORITHM,
+        nonce,
+        crypto_material_hash,
+        device_evidence_hash,
+    )
+}
+
+/// [`compute_report_data`] under the label `algorithm`.
+fn derive_report_data(
+    algorithm: &str,
     nonce: &[u8],
     crypto_material_hash: &[u8],
     device_evidence_hash: &[u8],
@@ -255,7 +287,7 @@ pub fn compute_report_data(
         )));
     }
     let digest = Sha256::new()
-        .chain_update(REPORT_DATA_V1_ALGORITHM)
+        .chain_update(algorithm)
         .chain_update(nonce)
         .chain_update(crypto_material_hash)
         .chain_update(device_evidence_hash)
@@ -265,6 +297,17 @@ pub fn compute_report_data(
         *target = byte;
     }
     Ok(out)
+}
+
+/// The bytes that take the nonce's place in a timestamped document's report
+/// data: seconds since the Unix epoch, big-endian, zero-padded on the left.
+fn timestamp_nonce(issued_at: Instant) -> [u8; NONCE_SIZE] {
+    let mut nonce = [0; NONCE_SIZE];
+    let seconds = issued_at.unix_seconds().to_be_bytes();
+    for (target, byte) in nonce.iter_mut().rev().zip(seconds.iter().rev()) {
+        *target = *byte;
+    }
+    nonce
 }
 
 /// Generates a challenge nonce from the operating system's random source.
@@ -293,7 +336,27 @@ pub fn parse(doc: &[u8], expected_nonce: &[u8]) -> Result<Document, DocumentErro
         )));
     }
     let mut document = decode(doc)?;
+    if document.challenge.issued_at.is_some() {
+        return Err(DocumentError::rejected(
+            "a timestamped document answers no nonce",
+        ));
+    }
     document.bind(expected_nonce)?;
+    Ok(document)
+}
+
+/// [`parse`] for a timestamped document. It does not judge whether the time,
+/// which [`Document::issued_at`] returns, is recent enough.
+pub fn parse_timestamped(doc: &[u8]) -> Result<Document, DocumentError> {
+    let mut document = decode(doc)?;
+    let Some(issued_at) = &document.challenge.issued_at else {
+        return Err(DocumentError::rejected(
+            "document carries no challenge.issued_at",
+        ));
+    };
+    let issued_at = decode_issued_at(issued_at)?;
+    document.bind(&timestamp_nonce(issued_at))?;
+    document.issued_at = Some(issued_at);
     Ok(document)
 }
 
@@ -352,6 +415,7 @@ pub fn decode(doc: &[u8]) -> Result<Document, DocumentError> {
         crypto_material,
         device_evidence,
         report_data: None,
+        issued_at: None,
     })
 }
 
@@ -469,10 +533,19 @@ impl Document {
         self.report_data
     }
 
+    /// The time that a document from [`parse_timestamped`] binds; `None` for
+    /// any other document.
+    pub fn issued_at(&self) -> Option<Instant> {
+        self.issued_at
+    }
+
     /// Checks the challenge against the caller's nonce and records the
     /// recomputed report data.
     fn bind(&mut self, expected_nonce: &[u8]) -> Result<(), DocumentError> {
-        if self.challenge.nonce != canonical::encode_lower_hex(expected_nonce) {
+        if self.challenge.issued_at.is_none()
+            && self.challenge.nonce.as_deref()
+                != Some(canonical::encode_lower_hex(expected_nonce).as_str())
+        {
             return Err(DocumentError::rejected(
                 "challenge nonce does not match the expected nonce",
             ));
@@ -489,7 +562,12 @@ impl Document {
                 "device_evidence hash does not match cpu_evidence.endorsed.device_evidence_hash",
             ));
         }
-        let report_data = compute_report_data(expected_nonce, &crypto_hash, &device_hash)?;
+        let report_data = derive_report_data(
+            &self.challenge.report_data_algorithm,
+            expected_nonce,
+            &crypto_hash,
+            &device_hash,
+        )?;
         if canonical::encode_lower_hex(&report_data) != self.challenge.report_data {
             return Err(DocumentError::rejected(
                 "challenge report_data does not match the recomputed value",
@@ -539,7 +617,10 @@ fn decode_challenge(value: Value) -> Result<Challenge, DecodeError> {
     };
     for (name, value) in object.into_members() {
         match name.as_str() {
-            "nonce" => challenge.nonce = decode::string(value, "challenge.nonce")?,
+            "nonce" => challenge.nonce = Some(decode::string(value, "challenge.nonce")?),
+            "issued_at" => {
+                challenge.issued_at = Some(decode::string(value, "challenge.issued_at")?);
+            }
             "report_data" => {
                 challenge.report_data = decode::string(value, "challenge.report_data")?;
             }
@@ -595,19 +676,51 @@ fn decode_endorsed(value: Value) -> Result<EndorsedHashes, DecodeError> {
 }
 
 fn check_challenge(challenge: &Challenge) -> Result<(), DocumentError> {
-    if challenge.report_data_algorithm != REPORT_DATA_V1_ALGORITHM {
-        return Err(DocumentError::rejected(format!(
-            "unsupported challenge.report_data_algorithm {:?}",
-            challenge.report_data_algorithm
-        )));
+    match challenge.report_data_algorithm.as_str() {
+        REPORT_DATA_V1_ALGORITHM => {
+            if challenge.issued_at.is_some() {
+                return Err(DocumentError::rejected(format!(
+                    "challenge.issued_at needs challenge.report_data_algorithm {REPORT_DATA_V2_ALGORITHM:?}"
+                )));
+            }
+            let nonce = challenge.nonce.as_deref().unwrap_or_default();
+            canonical::decode_lower_hex("challenge.nonce", nonce, NONCE_SIZE)?;
+        }
+        REPORT_DATA_V2_ALGORITHM => {
+            if challenge.nonce.is_some() {
+                return Err(DocumentError::rejected(format!(
+                    "challenge.report_data_algorithm {REPORT_DATA_V2_ALGORITHM:?} takes no challenge.nonce"
+                )));
+            }
+            decode_issued_at(challenge.issued_at.as_deref().unwrap_or_default())?;
+        }
+        _ => {
+            return Err(DocumentError::rejected(format!(
+                "unsupported challenge.report_data_algorithm {:?}",
+                challenge.report_data_algorithm
+            )));
+        }
     }
-    canonical::decode_lower_hex("challenge.nonce", &challenge.nonce, NONCE_SIZE)?;
     canonical::decode_lower_hex(
         "challenge.report_data",
         &challenge.report_data,
         REPORT_DATA_SIZE,
     )?;
     Ok(())
+}
+
+/// Decodes `challenge.issued_at` into the time that it holds.
+fn decode_issued_at(issued_at: &str) -> Result<Instant, DocumentError> {
+    let bytes = canonical::decode_lower_hex("challenge.issued_at", issued_at, ISSUED_AT_SIZE)?;
+    let seconds = bytes
+        .iter()
+        .fold(0_u64, |seconds, byte| (seconds << 8) | u64::from(*byte));
+    // An instant ends with year 9999, the latest time that a document may
+    // carry.
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| Instant::from_unix(seconds, 0))
+        .ok_or_else(|| DocumentError::rejected("challenge.issued_at is out of range"))
 }
 
 /// Checks the CPU evidence and returns its decoded report.

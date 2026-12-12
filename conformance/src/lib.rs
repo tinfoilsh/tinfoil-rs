@@ -44,6 +44,9 @@ pub const SDK_NAME: &str = "tinfoil-rs";
 pub const STAGE_VERIFY: &str = "verify-attestation-v3";
 /// Strict parse, nonce equality, endorsed-section hashes, report data.
 pub const STAGE_CHECK_ENVELOPE: &str = "v3-check-envelope";
+/// [`STAGE_CHECK_ENVELOPE`] for a document that binds a time in place of a
+/// nonce.
+pub const STAGE_CHECK_TIMESTAMPED_ENVELOPE: &str = "v3-check-timestamped-envelope";
 /// The code bundle: identity, digest and predicate.
 pub const STAGE_AUTHENTICATE_PROVENANCE: &str = "v3-authenticate-provenance";
 /// The platform bundle and the endorsements artifact that it carries.
@@ -58,9 +61,10 @@ pub const STAGE_VERIFY_TIMESTAMP: &str = "v3-verify-timestamp";
 pub const STAGE_AUTHENTICATE_CONTAINERS: &str = "v3-authenticate-containers";
 
 /// Every stage name of the wire contract.
-pub const STAGES: [&str; 8] = [
+pub const STAGES: [&str; 9] = [
     STAGE_VERIFY,
     STAGE_CHECK_ENVELOPE,
+    STAGE_CHECK_TIMESTAMPED_ENVELOPE,
     STAGE_AUTHENTICATE_PROVENANCE,
     STAGE_ASSEMBLE_POLICY,
     STAGE_AUTHENTICATE_QUOTE,
@@ -211,7 +215,9 @@ pub struct AcceptOutputs {
     /// The hint of the pinned key that verified an approval.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub signing_key_hint: String,
-    /// The authenticated timestamp, RFC 3339 in UTC at second precision.
+    /// The authenticated timestamp, or the time that a timestamped document
+    /// binds, which its stage does not authenticate; RFC 3339 in UTC at
+    /// second precision.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub timestamp: String,
 }
@@ -971,6 +977,56 @@ mod stage_tests {
                 "{name}"
             );
         }
+    }
+
+    /// 2026-12-12T01:02:03Z as the `issued_at` of a challenge.
+    const ISSUED_AT_HEX: &str = "000000006b1c9d0b";
+    /// The first half of the report data of [`DOCUMENT_B64`], and of the
+    /// same document when it binds [`ISSUED_AT_HEX`] in place of its nonce.
+    const REPORT_DATA_HEX: &str =
+        "0a53266ae5f1ded9b7e9de4762daaba03a16f28fe23ee91d9471d60985c5291b";
+    const TIMESTAMPED_REPORT_DATA_HEX: &str =
+        "6a7f0b9f620675adfc8a3d3381fe9113e6645b19fbb6c6c1fe66c38914ca8739";
+
+    #[test]
+    fn the_timestamped_stage_answers_with_the_time_that_the_document_binds() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let run_stage = |document: &[u8]| {
+            let input = serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "document_b64": STANDARD.encode(document),
+            });
+            run(
+                STAGE_CHECK_TIMESTAMPED_ENVELOPE,
+                input.to_string().as_bytes(),
+            )
+        };
+        let challenged = String::from_utf8(decode_base64(DOCUMENT_B64).unwrap()).unwrap();
+        let timestamped = challenged
+            .replace(
+                &format!(r#""nonce":"{NONCE_HEX}""#),
+                &format!(r#""issued_at":"{ISSUED_AT_HEX}""#),
+            )
+            .replace(REPORT_DATA_HEX, TIMESTAMPED_REPORT_DATA_HEX)
+            .replace("report-data/v1", "report-data/v2");
+
+        let (output, code) = run_stage(timestamped.as_bytes());
+        assert_eq!(code, EXIT_ACCEPTED);
+        assert_eq!(
+            serde_json::to_string(&output).unwrap(),
+            r#"{"stage":"v3-check-timestamped-envelope","accepted":true,"outputs":{"timestamp":"2026-12-12T01:02:03Z"}}"#
+        );
+
+        // Neither stage takes the other kind of document.
+        let rejection = Some(Rejection {
+            code: CODE_ENVELOPE_REJECTED.to_owned(),
+        });
+        let (output, code) = run_stage(challenged.as_bytes());
+        assert_eq!((code, output.rejection), (EXIT_REJECTED, rejection.clone()));
+        let (output, code) = check(&STANDARD.encode(&timestamped), NONCE_HEX);
+        assert_eq!((code, output.rejection), (EXIT_REJECTED, rejection));
     }
 
     /// The published build attestation of the image with
