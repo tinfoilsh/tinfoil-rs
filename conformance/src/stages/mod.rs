@@ -8,6 +8,7 @@ pub(crate) mod authenticate_containers;
 pub(crate) mod authenticate_provenance;
 pub(crate) mod authenticate_quote;
 pub(crate) mod check_envelope;
+pub(crate) mod check_timestamped_envelope;
 pub(crate) mod verify_attestation;
 pub(crate) mod verify_timestamp;
 
@@ -21,8 +22,8 @@ use tinfoil_verifier::{ConfigTrust, DangerousTestOnlyRoots, Policy, Verifier};
 use super::{
     AcceptOutputs, EXIT_ACCEPTED, EXIT_REJECTED, Input, Output, Rejection, STAGE_ASSEMBLE_POLICY,
     STAGE_AUTHENTICATE_APPROVAL, STAGE_AUTHENTICATE_CONTAINERS, STAGE_AUTHENTICATE_PROVENANCE,
-    STAGE_AUTHENTICATE_QUOTE, STAGE_CHECK_ENVELOPE, STAGE_VERIFY, STAGE_VERIFY_TIMESTAMP,
-    decode_base64, malformed, unsupported,
+    STAGE_AUTHENTICATE_QUOTE, STAGE_CHECK_ENVELOPE, STAGE_CHECK_TIMESTAMPED_ENVELOPE, STAGE_VERIFY,
+    STAGE_VERIFY_TIMESTAMP, decode_base64, malformed, unsupported,
 };
 
 /// The vendor anchors of an input: the AMD chain, intermediate and then
@@ -67,6 +68,7 @@ pub(crate) fn run(stage: &str, input: &Input) -> (Output, i32) {
         STAGE_VERIFY_TIMESTAMP => return verify_timestamp::run(input),
         STAGE_VERIFY
         | STAGE_CHECK_ENVELOPE
+        | STAGE_CHECK_TIMESTAMPED_ENVELOPE
         | STAGE_AUTHENTICATE_PROVENANCE
         | STAGE_ASSEMBLE_POLICY
         | STAGE_AUTHENTICATE_QUOTE
@@ -79,6 +81,7 @@ pub(crate) fn run(stage: &str, input: &Input) -> (Output, i32) {
     match stage {
         STAGE_VERIFY => verify_attestation::run(input, &verifier),
         STAGE_CHECK_ENVELOPE => check_envelope::run(input),
+        STAGE_CHECK_TIMESTAMPED_ENVELOPE => check_timestamped_envelope::run(input),
         STAGE_AUTHENTICATE_PROVENANCE => authenticate_provenance::run(input),
         STAGE_ASSEMBLE_POLICY => assemble_policy::run(input),
         STAGE_AUTHENTICATE_QUOTE => authenticate_quote::run(input),

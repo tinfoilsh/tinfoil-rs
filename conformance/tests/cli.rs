@@ -58,6 +58,7 @@ fn capabilities_list_the_stages_of_this_build() {
     let stages = capabilities["v3"]["stages_supported"].as_array().unwrap();
     for stage in [
         "v3-check-envelope",
+        "v3-check-timestamped-envelope",
         "v3-authenticate-approval",
         "v3-verify-timestamp",
         "v3-authenticate-containers",

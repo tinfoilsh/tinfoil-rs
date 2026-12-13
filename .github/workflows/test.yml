@@ -190,7 +190,7 @@ jobs:
         with:
           repository: tinfoilsh/tinfoil-conformance
           # Pinned; bump deliberately when the vector suite changes.
-          ref: 3be1497214ccfaca874c70ece906f63dadc35ef6
+          ref: ce5ad108d412ebd6a7123e0cad1bc45fe413fa48
           path: tinfoil-conformance
           persist-credentials: false
 
