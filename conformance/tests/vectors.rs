@@ -53,6 +53,7 @@ const MUST_PASS: &[&str] = &[
     "quote-tdx",
     "real-frozen",
     "rfc3161",
+    "timestamped-envelope",
 ];
 
 /// Without the stages compiled in, every fixture is skipped and none is
