@@ -93,7 +93,7 @@ fn gateway_answer(seen: &Seen) -> Option<Reply> {
         );
         return Some(Reply::ok(&format!("relayed for {label} and {nonce}")).plaintext());
     }
-    if seen.method == "GET" && path.ends_with("/models") {
+    if seen.method == "GET" && !seen.sealed && path.ends_with("/models") {
         return Some(Reply::ok(r#"{"object":"list","data":[]}"#).plaintext());
     }
     None
@@ -361,6 +361,33 @@ async fn the_model_list_is_the_gateways_answer_and_a_redirect_is_not_followed() 
     let error = client.execute(elsewhere).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Configuration);
     assert_eq!(server.seen().len(), 2);
+
+    // A `GET` to the same path that carries a body is sealed to a replica:
+    // the body does not reach the gateway as it is.
+    let mut with_body = Request::new(Method::GET, server.url("mount/v1/models"));
+    *with_body.body_mut() = Some("not for the gateway".into());
+    let headers = with_body.headers_mut();
+    headers.insert(AUTHORIZATION, HeaderValue::from_static(CALLER));
+    headers.insert(MODEL_HEADER, HeaderValue::from_static(MODEL));
+    let response = client.execute(with_body).await.unwrap();
+    assert_eq!(response.text().await.unwrap(), "a sealed answer");
+    let seen = server.seen();
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert!(seen[2].target.starts_with("/mount/replica-attestation?"));
+    let sealed = &seen[3];
+    assert_eq!(
+        (sealed.method.as_str(), sealed.target.as_str()),
+        ("GET", "/mount/v1/models")
+    );
+    assert!(sealed.sealed);
+    assert_eq!(sealed.header("x-tinfoil-seal"), Some(ONE));
+    // Over HTTP/1.1 the HTTP stack sends no body of undeclared length with
+    // a `GET`, so the sealed body does not arrive either. Nothing of the
+    // body arrives as it is.
+    assert!(!String::from_utf8_lossy(&sealed.wire).contains("not for the gateway"));
+    for request in &seen {
+        assert!(!String::from_utf8_lossy(&request.wire).contains("not for the gateway"));
+    }
 }
 
 /// The size of the body of

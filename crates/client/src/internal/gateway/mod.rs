@@ -90,10 +90,12 @@ pub(crate) struct Config<V: Evidence> {
 
 /// Seals each request to a verified replica of the model that it names.
 ///
-/// - **The model list.** A `GET` whose path ends in `/models` names no
-///   model and has no body to seal: it goes to the gateway as it is,
-///   without a routing header, and the gateway's response is returned
-///   unchanged. No replica is selected or verified for it.
+/// - **The model list.** A `GET` without a body whose path ends in
+///   `/models` names no model and has nothing to seal: it goes to the
+///   gateway as it is, without a routing header, and the gateway's
+///   response is returned unchanged. No replica is selected or verified
+///   for it. A `GET` to such a path that carries a body is sealed to a
+///   replica like any other request, so that no body is sent unsealed.
 /// - **Replicas.** A caller is a model together with the request's
 ///   `Authorization` header. A request is sealed to the first replica of
 ///   its caller, in the order of its cache prefix ([`rank`]), whose
@@ -175,9 +177,12 @@ fn text(value: Option<&HeaderValue>) -> String {
         .unwrap_or_default()
 }
 
-/// Whether `request` asks for the model list.
+/// Whether `request` asks for the model list: a `GET` without a body to a
+/// path that ends in [`MODELS_PATH`].
 fn lists_models(request: &Request) -> bool {
-    request.method() == Method::GET && request.url().path().ends_with(MODELS_PATH)
+    request.method() == Method::GET
+        && request.body().is_none()
+        && request.url().path().ends_with(MODELS_PATH)
 }
 
 /// The label that `response` redirects a request that was sealed to

@@ -796,6 +796,48 @@ async fn a_request_for_the_model_list_goes_to_the_gateway_as_it_is() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_get_for_the_model_list_that_carries_a_body_is_sealed_like_any_other_request() {
+    let fake = Fake::selecting(&["first"], &[]);
+    let listing = |body: reqwest::Body, model: Option<&'static str>| {
+        let target = Url::parse("https://gateway.example/v1/models").unwrap();
+        let mut request = Request::new(Method::GET, target);
+        *request.body_mut() = Some(body);
+        let headers = request.headers_mut();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer one"));
+        if let Some(model) = model {
+            headers.insert(MODEL_HEADER, HeaderValue::from_static(model));
+        }
+        request
+    };
+    let streamed = || {
+        let chunks = vec![Ok::<_, std::io::Error>("a streamed body")];
+        reqwest::Body::wrap_stream(futures_util::stream::iter(chunks))
+    };
+
+    let response = fake.send(listing("a body".into(), Some(MODEL))).await;
+    assert_eq!(response.unwrap().status(), StatusCode::NO_CONTENT);
+    let sent = fake.world(|world| world.sent[0].clone());
+    assert_eq!(sent.replica, "first");
+    assert_eq!(sent.header("x-tinfoil-seal"), Some("first"));
+    assert_eq!(sent.body.as_deref(), Some(b"a body".as_slice()));
+    fake.send(listing(streamed(), Some(MODEL))).await.unwrap();
+    fake.send(listing("".into(), Some(MODEL))).await.unwrap();
+    assert_eq!(fake.sealed_to(), ["first", "first", "first"]);
+
+    // Without a model it is refused as any other request is.
+    for body in ["a body".into(), streamed()] {
+        let error = fake.send(listing(body, None)).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Configuration);
+        assert!(error.to_string().contains("names no model"), "{error}");
+    }
+    assert!(
+        fake.world(|world| world.listed.is_empty()),
+        "a body is never sent to the gateway as it is"
+    );
+    assert_eq!(fake.sealed_to().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_request_to_another_origin_or_one_that_cannot_be_sealed_touches_nothing() {
     let fake = Fake::selecting(&["first"], &[]);
     for target in [

@@ -65,11 +65,13 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// fetch of a replica's attestation document, goes to the gateway's URL,
 /// and a request to any other origin is refused.
 ///
-/// A `GET` whose path ends in `/models` asks the gateway for its model
-/// list. It names no model and has no body to seal, so it is sent to the
-/// gateway as it is and the response is returned unchanged; nothing of it
-/// is attested, and the client does not rely on it. Any other request that
-/// names no model is refused with a configuration error.
+/// A `GET` without a body whose path ends in `/models` asks the gateway for
+/// its model list. It names no model and has nothing to seal, so it is
+/// sent to the gateway as it is and the response is returned unchanged;
+/// nothing of it is attested, and the client does not rely on it. A `GET`
+/// to such a path that carries a body is sealed to a replica like any
+/// other request, and any other request that names no model is refused
+/// with a configuration error.
 ///
 /// On the paths ending in `/chat/completions`, `/completions` and
 /// `/responses`, the client removes `user_cache_secret` from a JSON body
