@@ -173,10 +173,7 @@ fn a_builder_does_no_io_and_prints_no_secret() {
         );
     let printed = format!("{builder:?}");
     assert!(!printed.contains("hunter2") && !printed.contains("cache-scope-value"));
-    assert!(
-        printed.contains("tinfoil-inference/some-model"),
-        "{printed}"
-    );
+    assert!(printed.contains("tinfoil-inference/some-model"));
 }
 
 /// The enclave client, as a caller writes it.

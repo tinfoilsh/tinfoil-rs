@@ -123,7 +123,7 @@ fn without_a_prefix_the_order_is_random() {
 
 #[test]
 fn the_selection_url_joins_under_the_gateways_path() {
-    let nonce = [0x5au8; NONCE_SIZE];
+    let nonce = crate::verifier::random_nonce().unwrap();
     let hex = lower_hex(&nonce);
     for (gateway, root) in [
         ("https://gateway.example/", "https://gateway.example/"),
@@ -198,7 +198,7 @@ fn selection(exclude: &[&str]) -> Selection {
         model: "m".to_owned(),
         authorization: Some(HeaderValue::from_static("Bearer key")),
         prefix: Some(HeaderValue::from_static("prefix")),
-        nonce: [7u8; NONCE_SIZE],
+        nonce: crate::verifier::random_nonce().unwrap(),
         exclude: exclude.iter().map(|label| (*label).to_owned()).collect(),
     }
 }
@@ -216,7 +216,9 @@ async fn a_selection_asks_the_gateway_and_reads_its_answer() {
         "document",
     ))
     .await;
-    let selected = select(&url, selection(&["a", "b"])).await.unwrap();
+    let asked = selection(&["a", "b"]);
+    let nonce = lower_hex(&asked.nonce);
+    let selected = select(&url, asked).await.unwrap();
     assert_eq!(selected.label, label);
     assert_eq!(selected.document, b"document");
     assert_eq!(
@@ -227,7 +229,6 @@ async fn a_selection_asks_the_gateway_and_reads_its_answer() {
         }
     );
     let head = seen.lock().unwrap().pop().unwrap();
-    let nonce = lower_hex(&[7u8; NONCE_SIZE]);
     assert!(
         head.starts_with(&format!(
             "get /mount/replica-attestation?nonce={nonce}&exclude=a,b http/1.1\r\n"
@@ -252,6 +253,7 @@ async fn a_selection_asks_the_gateway_and_reads_its_answer() {
         prefix: None,
         ..selection(&[])
     };
+    let nonce = lower_hex(&plain.nonce);
     let selected = select(&url, plain).await.unwrap();
     assert_eq!(selected.entry.project, None);
     let head = seen.lock().unwrap().pop().unwrap();
