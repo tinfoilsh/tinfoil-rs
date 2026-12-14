@@ -252,8 +252,8 @@ impl<V: Evidence> Replica<V> {
         locked(&self.last).clone()
     }
 
-    /// The models of the requests that were sealed to the replica, in
-    /// order.
+    /// The models of the requests that were sealed to the replica,
+    /// sorted.
     pub(crate) fn models(&self) -> Vec<String> {
         locked(&self.models).iter().cloned().collect()
     }

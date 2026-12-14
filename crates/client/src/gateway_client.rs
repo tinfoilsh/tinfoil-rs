@@ -44,7 +44,8 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// keeps conversations on one replica by, in `X-Tinfoil-Cache-Prefix`: an
 /// HMAC, under a key derived from the cache secret and the API key, of
 /// what the prompt starts with. The gateway cannot compute a prefix or
-/// link one to a prompt without the secret.
+/// link one to a prompt without the secret. A request that names no model
+/// is refused with a configuration error.
 ///
 /// [`build`](GatewayHttpClientBuilder::build) does no network I/O. On a
 /// model's first request the client asks the gateway to select a replica,
@@ -189,8 +190,8 @@ pub struct ReplicaVerification {
     /// The label that the gateway names the replica by, or its host in a
     /// catalog. It is what the client was told, not an attested fact.
     pub host: String,
-    /// The models of the requests that were sealed to the replica, in
-    /// order. They are the names that requests carried, not attested
+    /// The models of the requests that were sealed to the replica,
+    /// sorted. They are the names that requests carried, not attested
     /// identities.
     pub models: Vec<String>,
     /// The project reference that the replica is verified against.

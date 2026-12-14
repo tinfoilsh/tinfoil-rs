@@ -90,8 +90,10 @@ impl fmt::Display for ErrorKind {
 ///
 /// Every error has one [`ErrorKind`], which says what to do about it. The
 /// message is the kind, `" error: "`, then the cause, as in
-/// `attestation error: <cause>`. [`source`](StdError::source) returns the
-/// underlying error when there is one.
+/// `attestation error: <cause>`; the cause may start with what the client
+/// was doing, as in `attestation error: <context>: <cause>`.
+/// [`source`](StdError::source) returns the underlying error when there is
+/// one.
 ///
 /// For an attestation document that the verifier rejected, the source is
 /// the verifier's [`Error::Verification`](crate::verifier::Error::Verification).
