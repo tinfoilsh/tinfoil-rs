@@ -61,9 +61,10 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// selects among the replicas that the catalog lists instead.
 ///
 /// The client keeps the verification and the connections of at most 256
-/// replicas, whichever models and credentials they serve. For one more it
-/// gives up the replica that it used least recently, and verifies that
-/// one again if a later request is routed to it.
+/// replicas, whichever models and credentials they serve, and among them
+/// the replicas that failed verification. For one more it gives up the
+/// replica that it used least recently, and verifies that one again if a
+/// later request is routed to it.
 ///
 /// A replica is known by the label that the gateway gives it. The client
 /// never resolves a label or connects to it: every request, and every
@@ -149,13 +150,11 @@ impl GatewayHttpClient {
         self.inner.reverify(model).await
     }
 
-    /// One entry for each replica that the client keeps, in the order of
-    /// their labels, without I/O. A replica is kept from its first
-    /// verification that passes until the client gives it up, so an entry
-    /// can hold a later attempt that failed. A replica whose first
-    /// verification fails has no entry: its failure is the error of the
-    /// request, and `on_verification_attempt` is told of it. The reports
-    /// are copies for the caller to keep.
+    /// One entry for each replica that the client has tried to verify,
+    /// failed replicas included, in the order of their labels, without
+    /// I/O. The client keeps at most 256 replicas: the entry of the one
+    /// that it used least recently goes when it gives that one up for one
+    /// more. The reports are copies for the caller to keep.
     pub fn replicas(&self) -> Vec<ReplicaVerification> {
         self.inner
             .replicas()
@@ -193,8 +192,8 @@ impl fmt::Debug for GatewayHttpClient {
     }
 }
 
-/// A replica of a gateway's model that a [`GatewayHttpClient`] keeps: one
-/// that it verified.
+/// A replica of a gateway's model that a [`GatewayHttpClient`] has tried
+/// to verify.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ReplicaVerification {

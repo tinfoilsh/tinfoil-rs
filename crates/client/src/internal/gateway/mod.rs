@@ -117,12 +117,14 @@ pub(crate) struct Config<V: Evidence> {
 ///   replicas. A request follows [`MAX_SEAL_REDIRECTS`] of them. Any other
 ///   response passes through, and so does a redirect of a request whose
 ///   body is a stream, which cannot be sent again.
-/// - **Bound.** The client keeps the replicas that verified, whichever
-///   callers they belong to, and [`MAX_REPLICAS`] of them at most
-///   ([`Kept`]). The one that was used least recently is given up for one
-///   more: for every caller, and with its verification and its
-///   connections, so that a later request for it verifies it again. A
-///   replica whose first verification fails is not kept at all.
+/// - **Bound.** The client keeps the replicas that requests were routed
+///   to, whichever callers they belong to and whatever became of their
+///   verification, and [`MAX_REPLICAS`] of them at most ([`Kept`]). The
+///   one that was used least recently is given up for one more: for every
+///   caller, and with its verification and its connections, so that a
+///   later request for it verifies it again. A replica that failed
+///   verification is kept like any other, with its last attempt, and is
+///   never among a caller's replicas.
 ///
 /// The gateway is a handle: a clone shares the same state.
 pub(crate) struct Gateway<V: Evidence> {
@@ -139,8 +141,8 @@ impl<V: Evidence> Clone for Gateway<V> {
 
 struct Inner<V: Evidence> {
     config: Config<V>,
-    /// The replicas that verified, up to [`MAX_REPLICAS`], and the ones
-    /// whose first verification is in progress.
+    /// Every replica that a request or a verification was routed to,
+    /// verified or not, up to [`MAX_REPLICAS`].
     replicas: Mutex<Kept<Replica<V>>>,
     /// The replica that the gateway redirected each cache prefix to.
     rerouted: Mutex<HashMap<String, String>>,
@@ -159,7 +161,7 @@ struct Wanted {
     order: String,
 }
 
-/// A replica that the client keeps.
+/// A replica that the client has tried to verify.
 pub(crate) struct ReplicaState<V> {
     pub(crate) key: ReplicaKey,
     /// The models of the requests that were sealed to the replica.
@@ -249,10 +251,7 @@ impl<V: Evidence> Gateway<V> {
                         replica.ensure_verified().await
                     };
                     match verified {
-                        Ok(evidence) => {
-                            self.inner.keep(&replica);
-                            return Ok(evidence);
-                        }
+                        Ok(evidence) => return Ok(evidence),
                         Err(error) if again && replica.current_verification().is_some() => {
                             return Err(error);
                         }
@@ -282,10 +281,9 @@ impl<V: Evidence> Gateway<V> {
         Err(failure.unwrap_or_else(|| no_replica(model)))
     }
 
-    /// An entry for each replica that the client keeps, in the order of
-    /// their labels, without I/O. A replica is kept from its first
-    /// verification that passes until the client gives it up, so an entry
-    /// can hold a later attempt that failed.
+    /// An entry for each replica that the client keeps and has tried to
+    /// verify, a failed one included, in the order of their labels,
+    /// without I/O.
     pub(crate) fn replicas(&self) -> Vec<ReplicaState<V>> {
         let replicas = locked(&self.inner.replicas).all();
         let mut states: Vec<ReplicaState<V>> = replicas
@@ -327,11 +325,12 @@ fn no_replica(model: &str) -> Error {
 }
 
 impl<V: Evidence> Inner<V> {
-    /// The replica of `key` for a request to use: the one that the client
-    /// keeps, or one that is not verified yet, which the requests that
-    /// wait for its first verification share.
+    /// The replica of `key`, for a request to use. It is made on first
+    /// use and kept from then on; the replica that is given up for a new
+    /// one, when the client keeps as many as it may, is forgotten for
+    /// every caller.
     fn replica(&self, key: ReplicaKey) -> Arc<Replica<V>> {
-        locked(&self.replicas).get_or_try(&key, || {
+        let (replica, given_up) = locked(&self.replicas).get_or_keep(&key, || {
             Replica::new(
                 key.clone(),
                 Arc::clone(&self.config.enclave_for),
@@ -339,22 +338,16 @@ impl<V: Evidence> Inner<V> {
                 Arc::clone(&self.config.mode),
                 self.config.gateway_url.clone(),
             )
-        })
-    }
-
-    /// Keeps `replica`, which holds a verification. The replica that is
-    /// given up for it, if the client keeps as many as it may, is
-    /// forgotten for every caller.
-    fn keep(&self, replica: &Arc<Replica<V>>) {
-        let given_up = locked(&self.replicas).keep(replica.key(), replica);
+        });
         if let Source::Gateway { routes, .. } = &self.config.source {
-            for (key, _) in &given_up {
-                routes.forget_everywhere(key);
+            for (gone, _) in &given_up {
+                routes.forget_everywhere(gone);
             }
         }
         // Dropped outside the lock, with their connections unless a
         // request still uses them.
         drop(given_up);
+        replica
     }
 
     /// The replica that the gateway redirected `prefix` to, if any.
@@ -406,10 +399,7 @@ impl<V: Evidence> Inner<V> {
                 for key in self.listed(source, wanted)? {
                     let replica = self.replica(key);
                     match replica.ensure_verified().await {
-                        Ok(_) => {
-                            self.keep(&replica);
-                            return Ok(replica);
-                        }
+                        Ok(_) => return Ok(replica),
                         Err(error) => failure = Some(error),
                     }
                 }
@@ -427,7 +417,6 @@ impl<V: Evidence> Inner<V> {
         for key in known {
             let replica = self.replica(key);
             if replica.ensure_verified().await.is_ok() {
-                self.keep(&replica);
                 return Ok(replica);
             }
             routes.forget(caller, replica.key());
@@ -439,9 +428,9 @@ impl<V: Evidence> Inner<V> {
     /// once its document, which comes with the answer, verifies under the
     /// policy that the answer's project resolves to. A replica that the
     /// client holds a valid verification of, from another caller's
-    /// requests, is not verified again. A replica that fails is not kept
-    /// and is excluded from the next selection; after [`MAX_SELECTIONS`]
-    /// answers the last failure is the result. An answer that names a
+    /// requests, is not verified again. A replica that fails is excluded
+    /// from the next selection; after [`MAX_SELECTIONS`] answers the last
+    /// failure is the result. An answer that names a
     /// label again under another project is another replica, which is
     /// tried under that project.
     async fn selected(
@@ -486,7 +475,6 @@ impl<V: Evidence> Inner<V> {
                 exclude.push(selected.label);
                 continue;
             }
-            self.keep(&replica);
             routes.learn(caller, replica.key());
             return Ok(replica);
         }
@@ -563,7 +551,6 @@ impl<V: Evidence> Inner<V> {
                     "following the gateway's route to the replica {routed:?}"
                 ))
             })?;
-            self.keep(&next);
             self.remember(&wanted.order, &routed);
             if let Source::Gateway { routes, .. } = &self.config.source {
                 routes.learn(&caller, next.key());
