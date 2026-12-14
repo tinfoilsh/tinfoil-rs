@@ -76,6 +76,36 @@ fn the_routes_keep_a_bounded_number_of_callers_and_replicas() {
 }
 
 #[test]
+fn a_replica_that_is_given_up_is_forgotten_for_every_caller() {
+    let routes = Routes::default();
+    let (one, two, three) = (
+        caller("Bearer one"),
+        caller("Bearer two"),
+        caller("Bearer 3"),
+    );
+    routes.learn(&one, &replica("shared"));
+    routes.learn(&one, &replica("own"));
+    routes.learn(&two, &replica("shared"));
+    routes.learn(&three, &replica("other"));
+    routes.forget_everywhere(&replica("shared"));
+    assert_eq!(routes.of(&one), [replica("own")]);
+    assert!(routes.of(&two).is_empty());
+    assert_eq!(routes.of(&three), [replica("other")]);
+    assert_eq!(
+        routes.callers(),
+        2,
+        "a caller without a replica left takes no place in the table"
+    );
+    // Under another project the same label is another replica.
+    let other_project = ReplicaKey {
+        reference: "tinfoil-inference/other".to_owned(),
+        ..replica("own")
+    };
+    routes.forget_everywhere(&other_project);
+    assert_eq!(routes.of(&one), [replica("own")]);
+}
+
+#[test]
 fn replicas_are_tried_by_descending_rendezvous_score() {
     // SHA-256("prefix" || 0x00 || label), first 8 bytes, big-endian.
     let expected = |label: &str| {

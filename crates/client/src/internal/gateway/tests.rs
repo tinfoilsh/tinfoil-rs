@@ -467,6 +467,13 @@ async fn a_selected_replica_that_fails_verification_is_excluded_from_the_next() 
         ["good"],
         "nothing is sent to a replica that failed verification"
     );
+    let kept: Vec<String> = fake
+        .client
+        .replicas()
+        .into_iter()
+        .map(|replica| replica.key.label)
+        .collect();
+    assert_eq!(kept, ["good"], "a replica that failed is not kept");
     assert_eq!(
         fake.world(|world| world.told.clone()),
         [
@@ -491,6 +498,7 @@ async fn a_selected_replica_that_fails_verification_is_excluded_from_the_next() 
         "the gateway is asked a bounded number of times"
     );
     assert!(never.sealed_to().is_empty());
+    assert!(never.client.replicas().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1034,7 +1042,7 @@ async fn a_catalog_that_names_another_project_than_a_pin_refuses_a_verified_repl
 }
 
 #[tokio::test(start_paused = true)]
-async fn each_replica_has_an_entry_with_its_own_last_attempt() {
+async fn each_kept_replica_has_an_entry_with_its_own_last_attempt() {
     let hosts = ["a.example", "b.example"];
     let order = rank(hosts.to_vec(), |host| host, MODEL, None);
     let (bad, good) = (order[0], order[1]);
@@ -1044,28 +1052,19 @@ async fn each_replica_has_an_entry_with_its_own_last_attempt() {
     let verified = fake.client.ensure_verified(MODEL).await.unwrap();
     assert_eq!(verified.name, good);
 
+    // A replica that never verified is not kept: its attempts are told to
+    // the observer, and it has no entry.
     let entries = fake.client.replicas();
-    let labels: Vec<&str> = entries
-        .iter()
-        .map(|entry| entry.key.label.as_str())
-        .collect();
-    assert_eq!(
-        labels, hosts,
-        "the entries are in the order of their labels"
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].key.label, good);
+    assert_eq!(entries[0].key.reference, PROJECT);
+    assert_eq!(entries[0].key.model, MODEL);
+    assert_eq!(entries[0].current.as_ref().unwrap().name, good);
+    assert_eq!(entries[0].last_attempt.as_ref().unwrap().name, good);
+    assert!(
+        entries[0].models.is_empty(),
+        "no request was sealed to it yet"
     );
-    for entry in &entries {
-        assert_eq!(entry.key.reference, PROJECT);
-        assert_eq!(entry.key.model, MODEL);
-        if entry.key.label == bad {
-            assert!(entry.current.is_none());
-            let failure = entry.last_attempt.as_ref().unwrap_err();
-            assert_eq!(failure.kind(), ErrorKind::Attestation);
-        } else {
-            assert_eq!(entry.current.as_ref().unwrap().name, good);
-            assert_eq!(entry.last_attempt.as_ref().unwrap().name, good);
-            assert!(entry.models.is_empty(), "no request was sealed to it yet");
-        }
-    }
     assert_eq!(
         fake.world(|world| world.told.clone()),
         [
@@ -1076,24 +1075,119 @@ async fn each_replica_has_an_entry_with_its_own_last_attempt() {
         "every attempt is told with its replica's label, the retry included"
     );
 
+    // Once it verifies it has an entry too, in the order of the labels.
+    fake.world.lock().unwrap().broken.clear();
     fake.send(files(MODEL, "", MODEL)).await.unwrap();
+    assert_eq!(fake.sealed_to(), [bad]);
     let entries = fake.client.replicas();
-    let served = entries
+    let labels: Vec<&str> = entries
         .iter()
-        .find(|entry| entry.key.label == good)
-        .unwrap();
+        .map(|entry| entry.key.label.as_str())
+        .collect();
+    assert_eq!(labels, hosts);
+    let served = entries.iter().find(|entry| entry.key.label == bad).unwrap();
     assert_eq!(served.models, [MODEL]);
 
-    // Once the verification has run out the entry has no current one, and
-    // its last attempt is still the success.
+    // Once the verifications have run out the entries have no current one,
+    // and their last attempts are still the successes.
     tokio::time::advance(2 * HOUR).await;
+    for entry in fake.client.replicas() {
+        assert!(entry.current.is_none());
+        assert!(entry.last_attempt.is_ok());
+    }
+
+    // A kept replica that fails then keeps its entry, which holds that
+    // failure and no current verification.
+    fake.breaks(bad, Error::attestation("the document is rejected"));
+    let verified = fake.client.ensure_verified(MODEL).await.unwrap();
+    assert_eq!(verified.name, good);
     let entries = fake.client.replicas();
-    let expired = entries
+    assert_eq!(entries.len(), 2);
+    let failed = entries.iter().find(|entry| entry.key.label == bad).unwrap();
+    assert!(failed.current.is_none());
+    assert_eq!(
+        failed.last_attempt.as_ref().unwrap_err().kind(),
+        ErrorKind::Attestation
+    );
+    let passed = entries
         .iter()
         .find(|entry| entry.key.label == good)
         .unwrap();
-    assert!(expired.current.is_none());
-    assert_eq!(expired.last_attempt.as_ref().unwrap().name, good);
+    assert_eq!(passed.current.as_ref().unwrap().name, good);
+    assert_eq!(passed.last_attempt.as_ref().unwrap().name, good);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_client_keeps_a_bounded_number_of_replicas_and_gives_up_the_least_recent() {
+    let label = |i: usize| leaked(&format!("r{i:03}"));
+    let credential = |i: usize| format!("Bearer k{i}");
+    // The gateway names a replica of its own for each caller, except that
+    // it names `r001` for a second caller too.
+    let mut answers = vec![label(0), label(1), label(1)];
+    answers.extend((2..MAX_REPLICAS).map(label));
+    // What it answers once the client keeps as many replicas as it may.
+    answers.extend([label(MAX_REPLICAS), label(1), label(1)]);
+    let fake = Fake::selecting(&answers, &[]);
+
+    assert_eq!(fake.request(&credential(0), "").await.unwrap(), label(0));
+    assert_eq!(fake.request(&credential(1), "").await.unwrap(), label(1));
+    assert_eq!(fake.request("Bearer shared", "").await.unwrap(), label(1));
+    for i in 2..MAX_REPLICAS {
+        assert_eq!(fake.request(&credential(i), "").await.unwrap(), label(i));
+    }
+    assert_eq!(fake.client.replicas().len(), MAX_REPLICAS);
+    assert_eq!(fake.world(|world| world.selections.len()), MAX_REPLICAS + 1);
+
+    // A use of the oldest replica leaves `r001` the least recently used.
+    assert_eq!(fake.request(&credential(0), "").await.unwrap(), label(0));
+    let one_more = credential(MAX_REPLICAS);
+    assert_eq!(
+        fake.request(&one_more, "").await.unwrap(),
+        label(MAX_REPLICAS)
+    );
+    let kept: Vec<String> = fake
+        .client
+        .replicas()
+        .into_iter()
+        .map(|replica| replica.key.label)
+        .collect();
+    assert_eq!(kept.len(), MAX_REPLICAS, "the table does not grow");
+    assert!(kept.iter().any(|kept| kept == label(0)));
+    assert!(kept.iter().any(|kept| kept == label(MAX_REPLICAS)));
+    assert!(
+        !kept.iter().any(|kept| kept == label(1)),
+        "the least recently used replica is given up"
+    );
+
+    // It is gone from every caller: each of the two asks the gateway
+    // again, and the first of them verifies the replica again.
+    let asked = fake.world(|world| world.selections.len());
+    let verified = |fake: &Fake| {
+        fake.world(|world| {
+            world
+                .given
+                .iter()
+                .filter(|given| **given == label(1))
+                .count()
+        })
+    };
+    assert_eq!(verified(&fake), 1);
+    assert_eq!(fake.request(&credential(1), "").await.unwrap(), label(1));
+    assert_eq!(fake.world(|world| world.selections.len()), asked + 1);
+    assert_eq!(
+        verified(&fake),
+        2,
+        "a replica that was given up verifies again"
+    );
+    assert_eq!(fake.request("Bearer shared", "").await.unwrap(), label(1));
+    assert_eq!(fake.world(|world| world.selections.len()), asked + 2);
+    assert_eq!(verified(&fake), 2);
+
+    // And it took the place of the next least recently used one.
+    let kept = fake.client.replicas();
+    assert_eq!(kept.len(), MAX_REPLICAS);
+    assert!(!kept.iter().any(|kept| kept.key.label == label(2)));
+    assert!(kept.iter().any(|kept| kept.key.label == label(1)));
 }
 
 #[tokio::test(start_paused = true)]

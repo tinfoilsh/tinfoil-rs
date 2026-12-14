@@ -110,6 +110,15 @@ impl Routes {
         }
     }
 
+    /// Drops `replica` from the replicas known for every caller, as for a
+    /// replica that the client gave up.
+    pub(crate) fn forget_everywhere(&self, replica: &ReplicaKey) {
+        locked(&self.known).retain(|_, replicas| {
+            replicas.retain(|known| known != replica);
+            !replicas.is_empty()
+        });
+    }
+
     /// How many callers the table holds.
     #[cfg(test)]
     pub(crate) fn callers(&self) -> usize {
