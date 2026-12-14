@@ -44,8 +44,7 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// keeps conversations on one replica by, in `X-Tinfoil-Cache-Prefix`: an
 /// HMAC, under a key derived from the cache secret and the API key, of
 /// what the prompt starts with. The gateway cannot compute a prefix or
-/// link one to a prompt without the secret. A request that names no model
-/// is refused with a configuration error.
+/// link one to a prompt without the secret.
 ///
 /// [`build`](GatewayHttpClientBuilder::build) does no network I/O. On a
 /// model's first request the client asks the gateway to select a replica,
@@ -69,7 +68,8 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// A `GET` whose path ends in `/models` asks the gateway for its model
 /// list. It names no model and has no body to seal, so it is sent to the
 /// gateway as it is and the response is returned unchanged; nothing of it
-/// is attested, and the client does not rely on it.
+/// is attested, and the client does not rely on it. Any other request that
+/// names no model is refused with a configuration error.
 ///
 /// On the paths ending in `/chat/completions`, `/completions` and
 /// `/responses`, the client removes `user_cache_secret` from a JSON body
