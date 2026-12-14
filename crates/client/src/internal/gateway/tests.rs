@@ -62,6 +62,12 @@ struct World {
     answers: Vec<&'static str>,
     /// The project that the gateway names with a selection.
     project: Option<String>,
+    /// The projects that the gateway names with its selections instead,
+    /// when there are any: the nth with the nth, and every later one with
+    /// the last.
+    projects: Vec<&'static str>,
+    /// The projects whose replicas fail verification.
+    refused: Vec<&'static str>,
     /// The failure of every selection, when there is one.
     unselectable: Option<Error>,
     selections: Vec<Asked>,
@@ -189,9 +195,16 @@ fn enclaves(world: &Arc<Mutex<World>>, clock: &Clock) -> EnclaveFor<Record> {
         let name = leaked(&key.label);
         let verdict = {
             let (world, clock) = (Arc::clone(&world), clock.clone());
-            move || match world.lock().unwrap().broken.get(name) {
-                Some(failure) => Err(failure.clone()),
-                None => Ok(record(name, &clock, HOUR)),
+            let reference = key.reference.clone();
+            move || {
+                let world = world.lock().unwrap();
+                if world.refused.contains(&reference.as_str()) {
+                    return Err(Error::attestation("the replica runs another project"));
+                }
+                match world.broken.get(name) {
+                    Some(failure) => Err(failure.clone()),
+                    None => Ok(record(name, &clock, HOUR)),
+                }
             }
         };
         let source: EvidenceSource<Record> = {
@@ -273,12 +286,16 @@ impl Fake {
                     world.nonces.push(selection.nonce);
                     let nth = world.selections.len().min(world.answers.len());
                     let label = world.answers[nth - 1];
+                    let project = match world.selections.len().min(world.projects.len()) {
+                        0 => world.project.clone(),
+                        nth => Some(world.projects[nth - 1].to_owned()),
+                    };
                     let selected = match &world.unselectable {
                         Some(failure) => Err(failure.clone()),
                         None => Ok(Selected {
                             label: label.to_owned(),
                             entry: CatalogEntry {
-                                project: world.project.clone(),
+                                project,
                                 hosts: vec![label.to_owned()],
                             },
                             document: document_of(label, &selection.nonce),
@@ -1188,6 +1205,51 @@ async fn the_client_keeps_a_bounded_number_of_replicas_and_gives_up_the_least_re
     assert_eq!(kept.len(), MAX_REPLICAS);
     assert!(!kept.iter().any(|kept| kept.key.label == label(2)));
     assert!(kept.iter().any(|kept| kept.key.label == label(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_label_under_two_projects_is_two_replicas_each_tried_under_its_own() {
+    const OTHER: &str = "tinfoil-inference/other-model";
+
+    // An answer that fails under one project, then the same label under
+    // another: the label is excluded, and tried again all the same.
+    let fake = Fake::selecting(&["same", "same"], &[]);
+    {
+        let mut world = fake.world.lock().unwrap();
+        world.projects = vec![OTHER, PROJECT];
+        world.refused = vec![OTHER];
+    }
+    assert_eq!(fake.request("Bearer one", "").await.unwrap(), "same");
+    assert_eq!(
+        fake.world(|world| world.selections.clone()),
+        [
+            asked(Some("Bearer one"), None, &[]),
+            asked(Some("Bearer one"), None, &["same"]),
+        ]
+    );
+    assert_eq!(fake.world(|world| world.given.clone()), ["same", "same"]);
+    assert_eq!(
+        fake.world(|world| world.told.clone()),
+        [("same".to_owned(), false), ("same".to_owned(), true)]
+    );
+    let kept = fake.client.replicas();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].key.reference, PROJECT);
+
+    // The same label under two projects that both verify: each has its
+    // own entry and its own verification.
+    let fake = Fake::selecting(&["same", "same"], &[]);
+    fake.world.lock().unwrap().projects = vec![PROJECT, OTHER];
+    assert_eq!(fake.request("Bearer one", "").await.unwrap(), "same");
+    assert_eq!(fake.request("Bearer two", "").await.unwrap(), "same");
+    assert_eq!(fake.world(|world| world.given.clone()), ["same", "same"]);
+    let references: Vec<String> = fake
+        .client
+        .replicas()
+        .into_iter()
+        .map(|replica| replica.key.reference)
+        .collect();
+    assert_eq!(references, [OTHER, PROJECT]);
 }
 
 #[tokio::test(start_paused = true)]

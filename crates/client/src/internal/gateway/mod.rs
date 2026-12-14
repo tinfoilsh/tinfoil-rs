@@ -441,7 +441,9 @@ impl<V: Evidence> Inner<V> {
     /// client holds a valid verification of, from another caller's
     /// requests, is not verified again. A replica that fails is not kept
     /// and is excluded from the next selection; after [`MAX_SELECTIONS`]
-    /// answers the last failure is the result.
+    /// answers the last failure is the result. An answer that names a
+    /// label again under another project is another replica, which is
+    /// tried under that project.
     async fn selected(
         &self,
         select: &Select,
