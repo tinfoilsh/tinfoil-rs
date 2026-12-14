@@ -291,14 +291,6 @@ async fn an_answer_without_one_valid_label_is_a_network_error() {
             "an error status",
             answer("503 Service Unavailable", &[("X-Tinfoil-Seal", "a")], ""),
         ),
-        (
-            "a redirect",
-            answer(
-                "302 Found",
-                &[("X-Tinfoil-Seal", "a"), ("Location", "/elsewhere")],
-                "",
-            ),
-        ),
     ];
     for (case, answer) in cases {
         let (url, _, accepted) = gateway(answer).await;
@@ -306,6 +298,51 @@ async fn an_answer_without_one_valid_label_is_a_network_error() {
         assert_eq!(error.kind(), ErrorKind::Network, "{case}: {error}");
         assert_eq!(accepted.load(Ordering::SeqCst), 1, "{case}");
     }
+}
+
+/// The selection carries the caller's credential, so no redirect of it is
+/// followed: not to another origin, and not to the gateway's own.
+#[tokio::test]
+async fn a_redirect_of_a_selection_is_a_network_error_and_is_not_followed() {
+    let document = answer("200 OK", &[("X-Tinfoil-Seal", "a")], "document");
+    let (elsewhere, sent_elsewhere, reached_elsewhere) = gateway(document).await;
+    let locations = [
+        // Another origin, which would answer with a replica.
+        elsewhere.join("replica-attestation").unwrap().to_string(),
+        // The gateway's own origin, by a path and by a query alone.
+        "/mount/replica-attestation?again=1".to_owned(),
+        "?again=1".to_owned(),
+    ];
+    for location in locations {
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let redirect = answer(
+                status,
+                &[("X-Tinfoil-Seal", "a"), ("Location", &location)],
+                "",
+            );
+            let (url, seen, reached) = gateway(redirect).await;
+            let error = select(&url, selection(&[])).await.err().expect(status);
+            assert_eq!(error.kind(), ErrorKind::Network, "{status} {location}");
+            assert_eq!(
+                reached.load(Ordering::SeqCst),
+                1,
+                "{status} {location}: the gateway is asked once"
+            );
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+    assert_eq!(
+        reached_elsewhere.load(Ordering::SeqCst),
+        0,
+        "nothing is sent to a redirect's target"
+    );
+    assert!(sent_elsewhere.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
