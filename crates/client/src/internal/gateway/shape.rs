@@ -49,7 +49,8 @@ const BEARER_SCHEME: &[u8] = b"bearer";
 /// Shapes `request` for the gateway, with `secret` as the client's cache
 /// secret. Only a `POST` with a body is shaped, by its media type:
 ///
-/// - **JSON.** The body is read into memory, so that it can be sent again.
+/// - **JSON.** The body is read into memory, so that it can be sent again;
+///   a stream that produces no data stays a stream.
 ///   A body that is one JSON object names its model in
 ///   [`MODEL_HEADER`], unless the caller set the header. On the endpoints
 ///   that carry a prompt, the object gets the derived `cache_salt` in
@@ -114,6 +115,13 @@ pub(crate) async fn shape(mut request: Request, secret: Option<&Secret>) -> Resu
     }
     match (body, read) {
         (Some(body), _) => *request.body_mut() = Some(reqwest::Body::from(body)),
+        // A stream that produced no data stays one: it is still a body to
+        // the sealing transport, which holds the response to the rules for
+        // a sealed request.
+        (None, Some(read)) if read.is_empty() => {
+            let empty = futures_util::stream::empty::<Result<Bytes, std::convert::Infallible>>();
+            *request.body_mut() = Some(reqwest::Body::wrap_stream(empty));
+        }
         (None, Some(read)) => *request.body_mut() = Some(reqwest::Body::from(read)),
         (None, None) => {}
     }

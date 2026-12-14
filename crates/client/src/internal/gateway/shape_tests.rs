@@ -357,6 +357,12 @@ async fn a_streamed_json_body_is_read_and_can_be_sent_again() {
         .unwrap();
     assert_eq!(sent(&shaped), r#"{"model":"m"}"#);
     assert!(shaped.try_clone().is_some());
+
+    // A stream that produces no data is still a stream afterwards.
+    let empty = post(CHAT, JSON_MEDIA_TYPE, stream(&[]));
+    let shaped = shape(empty, secret(SPEC_SECRET).as_ref()).await.unwrap();
+    assert!(shaped.body().is_some());
+    assert!(shaped.try_clone().is_none());
 }
 
 #[tokio::test]
