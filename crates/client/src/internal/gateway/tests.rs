@@ -822,6 +822,16 @@ async fn a_request_to_another_origin_or_one_that_cannot_be_sealed_touches_nothin
     assert_eq!(error.kind(), ErrorKind::Configuration);
     assert!(error.to_string().contains("not UTF-8"), "{error}");
 
+    let mut unnamed = Request::new(Method::GET, Url::parse(FILES).unwrap());
+    unnamed
+        .headers_mut()
+        .insert(AUTHORIZATION, HeaderValue::from_static("Bearer one"));
+    let error = fake.send(unnamed).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Configuration);
+    assert!(error.to_string().contains("names no model"), "{error}");
+    let error = fake.client.ensure_verified("").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Configuration);
+
     let mut upgrade = files(MODEL, "Bearer one", "");
     upgrade
         .headers_mut()

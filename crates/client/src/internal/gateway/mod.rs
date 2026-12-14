@@ -215,6 +215,7 @@ impl<V: Evidence> Gateway<V> {
     /// that had none, is passed over. With no replica left, the last
     /// failure is the result.
     pub(crate) async fn verify_model(&self, model: &str, again: bool) -> Result<Arc<V>, Error> {
+        require_model(model)?;
         // No request, so no caller's credential and no cache prefix.
         let wanted = Wanted {
             model: model.to_owned(),
@@ -286,6 +287,18 @@ impl<V: Evidence> Gateway<V> {
         states.sort_by(|a, b| a.key.cmp(&b.key));
         states
     }
+}
+
+/// A configuration error for a request, or a verification, that names no
+/// model: a gateway has no replica to select for it.
+fn require_model(model: &str) -> Result<(), Error> {
+    if model.is_empty() {
+        return Err(Error::configuration(
+            "the request names no model: send a JSON body or an upload with a model, or set \
+             the X-Tinfoil-Model header",
+        ));
+    }
+    Ok(())
 }
 
 /// The error for a model whose entry lists no replica, which
@@ -467,6 +480,7 @@ impl<V: Evidence> Inner<V> {
                 .to_owned(),
             None => String::new(),
         };
+        require_model(&model)?;
         let wanted = Wanted {
             model,
             authorization: headers.get(AUTHORIZATION).cloned(),
