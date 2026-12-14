@@ -815,6 +815,13 @@ async fn a_request_to_another_origin_or_one_that_cannot_be_sealed_touches_nothin
             "{error}"
         );
     }
+    let mut unreadable = files(MODEL, "Bearer one", "");
+    let model = HeaderValue::from_bytes(b"test-model\xff").unwrap();
+    unreadable.headers_mut().insert(MODEL_HEADER, model);
+    let error = fake.send(unreadable).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Configuration);
+    assert!(error.to_string().contains("not UTF-8"), "{error}");
+
     let mut upgrade = files(MODEL, "Bearer one", "");
     upgrade
         .headers_mut()

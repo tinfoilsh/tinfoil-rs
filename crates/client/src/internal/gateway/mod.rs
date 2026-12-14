@@ -459,8 +459,16 @@ impl<V: Evidence> Inner<V> {
         let request = shape(request, self.config.secret.as_ref()).await?;
         let headers = request.headers();
         let prefix = headers.get(CACHE_PREFIX_HEADER).cloned();
+        // The model selects the policy, so it is read exactly or not at
+        // all.
+        let model = match headers.get(MODEL_HEADER) {
+            Some(model) => std::str::from_utf8(model.as_bytes())
+                .map_err(|_| Error::configuration("the model of the request is not UTF-8"))?
+                .to_owned(),
+            None => String::new(),
+        };
         let wanted = Wanted {
-            model: text(headers.get(MODEL_HEADER)),
+            model,
             authorization: headers.get(AUTHORIZATION).cloned(),
             order: text(prefix.as_ref()),
             prefix,
