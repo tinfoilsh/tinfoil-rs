@@ -19,9 +19,11 @@ use tinfoil::reqwest::header::{HeaderMap, HeaderValue};
 use tinfoil::reqwest::{Method, Request, Response, Url};
 use tinfoil::verifier::{BoxError, Policy, VerificationReport, VerifiedFacts};
 use tinfoil::{
-    AttestationFetcher, AttestationRelay, EnclaveHttpClient, EnclaveHttpClientBuilder, Error,
-    ErrorKind, FetchFuture, RequestBuilder, RouterAttestation, RouterAttestationFetcher,
-    RouterAttestationRelay, RouterHttpClient, RouterHttpClientBuilder, Transport, Trust, VERSION,
+    AttestationFetcher, AttestationRelay, Catalog, CatalogEntry, EnclaveHttpClient,
+    EnclaveHttpClientBuilder, Error, ErrorKind, FetchFuture, GatewayHttpClient,
+    GatewayHttpClientBuilder, ModelPin, ReplicaVerification, RequestBuilder, RouterAttestation,
+    RouterAttestationFetcher, RouterAttestationRelay, RouterHttpClient, RouterHttpClientBuilder,
+    Transport, Trust, VERSION, fetch_catalog,
 };
 
 fn handle<T: Clone + Send + Sync + std::fmt::Debug + 'static>() {}
@@ -72,6 +74,10 @@ fn the_http_clients_are_handles() {
     handle::<RouterHttpClient>();
     handle::<EnclaveHttpClientBuilder>();
     handle::<RouterHttpClientBuilder>();
+    handle::<GatewayHttpClient>();
+    handle::<GatewayHttpClientBuilder>();
+    handle::<ModelPin>();
+    handle::<ReplicaVerification>();
 }
 
 #[test]
@@ -91,6 +97,12 @@ fn the_accessors_have_their_signatures() {
     let _: fn(&RouterHttpClient) -> Option<VerificationReport> =
         RouterHttpClient::current_verification;
     let _: fn() -> RouterHttpClientBuilder = RouterHttpClient::builder;
+
+    let _: for<'a> fn(&'a GatewayHttpClient) -> &'a Url = GatewayHttpClient::base_url;
+    let _: fn(&GatewayHttpClient) -> Vec<ReplicaVerification> = GatewayHttpClient::replicas;
+    let _: fn() -> GatewayHttpClientBuilder = GatewayHttpClient::builder;
+    let _: fn(GatewayHttpClientBuilder) -> Result<GatewayHttpClient, Error> =
+        GatewayHttpClientBuilder::build;
 }
 
 #[test]
@@ -152,6 +164,19 @@ fn a_builder_does_no_io_and_prints_no_secret() {
         .timeout(Duration::from_secs(30));
     let printed = format!("{builder:?}");
     assert!(!printed.contains("cache-scope-value"));
+    let builder = GatewayHttpClient::builder()
+        .url("https://user:hunter2@gateway.example.com/")
+        .user_cache_secret("cache-scope-value")
+        .model_pin(
+            "some-model",
+            ModelPin::project("tinfoil-inference/some-model"),
+        );
+    let printed = format!("{builder:?}");
+    assert!(!printed.contains("hunter2") && !printed.contains("cache-scope-value"));
+    assert!(
+        printed.contains("tinfoil-inference/some-model"),
+        "{printed}"
+    );
 }
 
 /// The enclave client, as a caller writes it.
@@ -251,6 +276,41 @@ async fn router_client() -> Result<(), Error> {
         },
         Ok(_) => {}
     }
+    Ok(())
+}
+
+/// The gateway client, as a caller writes it.
+async fn gateway_client(catalog: Arc<Catalog>) -> Result<(), Error> {
+    let pin = ModelPin::project("tinfoil-inference/some-model@v1").policy(Policy::default());
+    let client: GatewayHttpClient = GatewayHttpClient::builder()
+        .url("https://gateway.example.com/tinfoil")
+        .model_pin("some-model", pin)
+        .policy(Policy::default())
+        .verification_check(check)
+        .on_verification_attempt(observe)
+        .user_cache_secret("opaque-random-value")
+        .timeout(Duration::from_secs(30))
+        .catalog(move || Arc::clone(&catalog))
+        .build()?;
+    let _: VerificationReport = send(client.ensure_verified("some-model")).await?;
+    let _: VerificationReport = send(client.reverify("some-model")).await?;
+    for replica in client.replicas() {
+        let _: (String, Vec<String>, String, String) = (
+            replica.host,
+            replica.models,
+            replica.reference,
+            replica.pinned_model,
+        );
+        let _: Option<VerificationReport> = replica.current;
+        let _: Result<VerificationReport, Error> = replica.last_attempt;
+    }
+    let _: Response = client.get(client.base_url().clone()).send().await?;
+    let request = Request::new(Method::GET, client.base_url().clone());
+    let _: Response = send(client.execute(request)).await?;
+    let fetched: Catalog = send(fetch_catalog("https://gateway.example.com/tinfoil")).await?;
+    let entry: Option<&CatalogEntry> = fetched.get("some-model");
+    let _: Option<(&Option<String>, &Vec<String>)> =
+        entry.map(|entry| (&entry.project, &entry.hosts));
     Ok(())
 }
 
@@ -452,6 +512,197 @@ async fn a_router_client_checks_its_options_before_any_io() {
     }
 }
 
+#[test]
+fn a_gateway_client_checks_its_options() {
+    let url = |url: &str| GatewayHttpClient::builder().url(url);
+    let pin = |model: &str, project: &str| {
+        GatewayHttpClient::builder().model_pin(model, ModelPin::project(project))
+    };
+    let exact = format!("tinfoil-inference/m@v1@sha256:{}", "ab".repeat(32));
+    for accepted in [pin("m", "tinfoil-inference/m"), pin("m", &exact)] {
+        accepted.build().expect("a client");
+    }
+    let cases: Vec<(GatewayHttpClientBuilder, &str)> = vec![
+        (url(""), "invalid gateway URL"),
+        (url("gateway.invalid"), "invalid gateway URL"),
+        (url("http://gateway.invalid/"), "HTTP is allowed only"),
+        (url("https://user:hunter2@gateway.invalid/"), "user name"),
+        (url("https://gateway.invalid/?key=hunter2"), "query"),
+        (url("https://gateway.invalid/#"), "fragment"),
+        (
+            GatewayHttpClient::builder().user_cache_secret(""),
+            "user cache secret is empty",
+        ),
+        (
+            GatewayHttpClient::builder().timeout(Duration::ZERO),
+            "timeout is zero",
+        ),
+        (pin("", "tinfoil-inference/m"), "empty model"),
+        (pin(" ", "tinfoil-inference/m"), "empty model"),
+        (pin("m", ""), "must belong to tinfoil-inference/"),
+        (pin("m", "tinfoilsh/m"), "must belong to tinfoil-inference/"),
+        (pin("m", "tinfoil-inference/m@"), "reference"),
+        (pin("m", "tinfoil-inference/m@sha256:bad"), "reference"),
+    ];
+    for (builder, reason) in cases {
+        let error = builder.build().expect_err("no client");
+        assert_eq!(error.kind(), ErrorKind::Configuration, "{error}");
+        let message = error.to_string();
+        assert!(message.contains(reason), "{message}");
+        assert!(!message.contains("hunter2"), "{message}");
+    }
+}
+
+/// A local HTTP server that counts its connections and answers each
+/// request, once it has read the request's head, with `status` and `body`.
+async fn http_server(status: &'static str, body: &'static str) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a local port");
+    let host = format!(
+        "127.0.0.1:{}",
+        listener.local_addr().expect("an address").port()
+    );
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => head.extend_from_slice(buffer.get(..read).unwrap_or_default()),
+                    }
+                }
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (host, accepted)
+}
+
+#[tokio::test]
+async fn a_gateway_client_is_built_without_io_and_stays_on_its_gateway() {
+    let (host, accepted) = http_server("200 OK", r#"{"object":"list","data":[]}"#).await;
+    let default = GatewayHttpClient::builder().build().expect("a client");
+    assert_eq!(
+        default.base_url().as_str(),
+        "https://inference-gateway.tinfoil.sh/"
+    );
+    for mount in ["mount", "mount/"] {
+        let client = GatewayHttpClient::builder()
+            .url(format!("http://{host}/{mount}"))
+            .model_pin("unserved", ModelPin::project("tinfoil-inference/unserved"))
+            .build()
+            .expect("a client");
+        assert_eq!(client.base_url().as_str(), format!("http://{host}/mount/"));
+        assert!(client.replicas().is_empty());
+    }
+    let client = GatewayHttpClient::builder()
+        .url(format!("http://{host}/mount"))
+        .catalog(|| Arc::new(Catalog::new()))
+        .build()
+        .expect("a client");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "a gateway client is built without network I/O"
+    );
+
+    // A model that the catalog does not list is refused without I/O, and
+    // so is a request to another origin.
+    let unlisted = client
+        .ensure_verified("unlisted")
+        .await
+        .expect_err("no entry");
+    assert_eq!(unlisted.kind(), ErrorKind::Configuration, "{unlisted}");
+    let elsewhere = client
+        .get("https://elsewhere.invalid/v1/models")
+        .bearer_auth("key")
+        .send()
+        .await
+        .expect_err("another origin");
+    assert_eq!(elsewhere.kind(), ErrorKind::Configuration, "{elsewhere}");
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+
+    // The model list is the gateway's own answer.
+    let listing = client
+        .get(client.base_url().join("v1/models").expect("a URL"))
+        .bearer_auth("key")
+        .send();
+    let listed = tokio::time::timeout(PATIENCE, listing)
+        .await
+        .expect("the gateway answers in time")
+        .expect("a response");
+    assert_eq!(listed.status(), 200);
+    let body = tokio::time::timeout(PATIENCE, listed.text())
+        .await
+        .expect("the body arrives in time")
+        .expect("a body");
+    assert_eq!(body, r#"{"object":"list","data":[]}"#);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_gateway_that_does_not_serve_a_model_is_a_configuration_error() {
+    let (host, accepted) = http_server("404 Not Found", "").await;
+    let client = GatewayHttpClient::builder()
+        .url(format!("http://{host}/"))
+        .build()
+        .expect("a client");
+    let request = client
+        .post(
+            client
+                .base_url()
+                .join("v1/chat/completions")
+                .expect("a URL"),
+        )
+        .bearer_auth("key")
+        .json(&serde_json::json!({"model": "unserved", "messages": []}))
+        .send();
+    let error = tokio::time::timeout(PATIENCE, request)
+        .await
+        .expect("the gateway answers in time")
+        .expect_err("no replica");
+    assert_eq!(error.kind(), ErrorKind::Configuration, "{error}");
+    assert!(error.to_string().contains("unserved"), "{error}");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_catalog_is_fetched_under_the_gateways_url() {
+    const CATALOG: &str = r#"{"served":{"project":"tinfoil-inference/served","repo":"tinfoilsh/served","hosts":["a.example"]},"legacy":{"repo":"tinfoilsh/legacy","hosts":["b.example"]}}"#;
+    let (host, accepted) = http_server("200 OK", CATALOG).await;
+    let fetching = fetch_catalog(format!("http://{host}/mount"));
+    let catalog = tokio::time::timeout(PATIENCE, fetching)
+        .await
+        .expect("the gateway answers in time")
+        .expect("a catalog");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    let served = CatalogEntry {
+        project: Some("tinfoil-inference/served".to_owned()),
+        hosts: vec!["a.example".to_owned()],
+    };
+    assert_eq!(catalog, Catalog::from([("served".to_owned(), served)]));
+
+    let refused = fetch_catalog("http://gateway.invalid/")
+        .await
+        .expect_err("a plaintext URL");
+    assert_eq!(refused.kind(), ErrorKind::Configuration, "{refused}");
+}
+
 #[tokio::test]
 async fn an_empty_repository_pin_is_refused_before_any_io() {
     // `.invalid` never resolves, so a connection attempt could not pass
@@ -481,6 +732,7 @@ fn the_callers_of_the_async_surface_compile() {
     // run, because they would open connections.
     let _ = enclave_client;
     let _ = router_client;
+    let _ = gateway_client;
 }
 
 #[cfg(feature = "openai")]

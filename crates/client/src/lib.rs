@@ -15,8 +15,10 @@
 //! |---|---|
 //! | Tinfoil's router, discovered (recommended) | [`RouterHttpClient`] |
 //! | an enclave that the caller names | [`EnclaveHttpClient`] |
+//! | Tinfoil's gateway, which selects a replica of each request's model (experimental) | [`GatewayHttpClient`] |
 //!
-//! The OpenAI client, `OpenAIClient`, is a layer over either HTTP client:
+//! The OpenAI client, `OpenAIClient`, is a layer over either of the first
+//! two HTTP clients:
 //! `OpenAIClient::new(http, options, config)` builds one without further
 //! network I/O, and `Client::connect(config)` (the same type) is the
 //! one-line drop-in over a router. It needs the `openai` feature, which is
@@ -177,6 +179,7 @@ mod attested_client;
 mod enclave_client;
 mod error;
 mod fetchers;
+mod gateway_client;
 mod internal;
 #[cfg(feature = "openai")]
 mod openai;
@@ -215,6 +218,10 @@ pub use fetchers::{
     AttestationFetcher, AttestationRelay, FetchFuture, RouterAttestation, RouterAttestationFetcher,
     RouterAttestationRelay,
 };
+pub use gateway_client::{
+    GatewayHttpClient, GatewayHttpClientBuilder, ModelPin, ReplicaVerification, fetch_catalog,
+};
+pub use internal::gateway::catalog::{Catalog, CatalogEntry};
 #[cfg(feature = "openai")]
 pub use openai::relaxed::{
     RelaxedChat, RelaxedChatRequestBuilder, RelaxedResponse, RelaxedStream, RelaxedStreamChunk,
