@@ -419,23 +419,7 @@ impl GatewayHttpClientBuilder {
         )?;
         self.options.check()?;
         let options = self.options;
-        let verifier = Arc::new(model_verifier(options.policy)?);
-        let projects = self
-            .model_pins
-            .iter()
-            .map(|(model, pin)| (model.clone(), pin.project.clone()));
-        let pins = Pins::new(projects)?;
-        let mut verifiers = HashMap::new();
-        for (model, pin) in self.model_pins {
-            let pinned = match pin.policy {
-                Some(policy) => Arc::new(model_verifier(policy)?),
-                None => Arc::clone(&verifier),
-            };
-            pinned
-                .check_pin_verifiability(&Pin::project(pin.project))
-                .map_err(enclave::from_verifier)?;
-            verifiers.insert(model, pinned);
-        }
+        let (pins, verifiers) = Verifiers::new(options.policy, self.model_pins)?;
         // The gateway relays attestation documents under its own URL.
         let relay = AttestationRelay::new(gateway_url.as_str())?;
         let fetch = fetchers::attestation_fetch(Some(Arc::new(relay)));
@@ -444,9 +428,7 @@ impl GatewayHttpClientBuilder {
             let checked = enclave::Config {
                 host: replica.label.clone(),
                 pin: replica.pin(),
-                verifier: Some(Arc::clone(
-                    verifiers.get(&replica.model).unwrap_or(&verifier),
-                )),
+                verifier: Some(Arc::clone(verifiers.of(&replica.model))),
                 verification_check: check.clone(),
                 on_verification_attempt: Some(notify),
             }
@@ -489,6 +471,45 @@ fn model_verifier(policy: Policy) -> Result<Verifier, Error> {
     Verifier::new(ConfigTrust::PublicRegistry, policy).map_err(enclave::from_verifier)
 }
 
+/// The verifier that each model's replicas are verified with.
+struct Verifiers {
+    /// The client's policy, for the models without a pin and for the pins
+    /// that set no policy.
+    client: Arc<Verifier>,
+    /// The policies of the pins that set one, by model.
+    pinned: HashMap<String, Arc<Verifier>>,
+}
+
+impl Verifiers {
+    /// Checks `model_pins` and builds the verifiers of `policy` and of each
+    /// pin's policy. The failures are those of steps 3 and 4 of
+    /// [`GatewayHttpClientBuilder::build`].
+    fn new(policy: Policy, model_pins: BTreeMap<String, ModelPin>) -> Result<(Pins, Self), Error> {
+        let client = Arc::new(model_verifier(policy)?);
+        let projects = model_pins
+            .iter()
+            .map(|(model, pin)| (model.clone(), pin.project.clone()));
+        let pins = Pins::new(projects)?;
+        let mut pinned = HashMap::new();
+        for (model, pin) in model_pins {
+            let verifier = match pin.policy {
+                Some(policy) => Arc::new(model_verifier(policy)?),
+                None => Arc::clone(&client),
+            };
+            verifier
+                .check_pin_verifiability(&Pin::project(pin.project))
+                .map_err(enclave::from_verifier)?;
+            pinned.insert(model, verifier);
+        }
+        Ok((pins, Self { client, pinned }))
+    }
+
+    /// The verifier of the replicas of `model`.
+    fn of(&self, model: &str) -> &Arc<Verifier> {
+        self.pinned.get(model).unwrap_or(&self.client)
+    }
+}
+
 /// Reads the catalog of the gateway at `gateway_url`, to pass to a
 /// [`GatewayHttpClient`] as its
 /// [`catalog`](GatewayHttpClientBuilder::catalog).
@@ -507,4 +528,63 @@ fn model_verifier(policy: Policy) -> Result<Verifier, Error> {
 pub async fn fetch_catalog(gateway_url: impl AsRef<str>) -> Result<Catalog, Error> {
     let gateway_url = base_url::validate_as(gateway_url.as_ref(), "gateway URL")?;
     catalog::fetch_catalog(&gateway_url).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn a_pin_with_a_policy_replaces_the_clients_and_one_without_inherits_it() {
+        let client = Policy {
+            freshness_max_age: HOUR,
+            ..Policy::default()
+        };
+        let replacing = ModelPin::project("tinfoil-inference/replaces").policy(Policy::default());
+        let model_pins = BTreeMap::from([
+            (
+                "inherits".to_owned(),
+                ModelPin::project("tinfoil-inference/inherits"),
+            ),
+            ("replaces".to_owned(), replacing),
+        ]);
+        let (pins, verifiers) = Verifiers::new(client, model_pins).unwrap();
+        assert_eq!(verifiers.of("inherits").freshness_max_age(), HOUR);
+        assert_eq!(verifiers.of("unpinned").freshness_max_age(), HOUR);
+        assert_eq!(
+            verifiers.of("replaces").freshness_max_age(),
+            Verifier::default().freshness_max_age(),
+            "what the pin's policy leaves unset takes the default, not the client's value"
+        );
+        let entry = catalog::CatalogEntry {
+            project: Some("tinfoil-inference/replaces".to_owned()),
+            hosts: vec!["a.example".to_owned()],
+        };
+        assert_eq!(
+            pins.resolve("replaces", Some(&entry)).unwrap(),
+            "tinfoil-inference/replaces"
+        );
+    }
+
+    #[test]
+    fn a_policy_that_makes_no_verifier_is_refused_for_the_client_and_for_a_pin() {
+        let invalid = || Policy {
+            freshness_max_age: Duration::MAX,
+            ..Policy::default()
+        };
+        let error = GatewayHttpClient::builder()
+            .policy(invalid())
+            .build()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Configuration);
+        let pin = ModelPin::project("tinfoil-inference/m").policy(invalid());
+        let error = GatewayHttpClient::builder()
+            .model_pin("m", pin)
+            .build()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Configuration);
+    }
 }
