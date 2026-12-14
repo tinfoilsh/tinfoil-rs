@@ -239,26 +239,35 @@ impl<V: Evidence> Execute for AttestedClient<V> {
     ///
     /// Whatever the outcome, the body of the response is guarded, so that
     /// a failed read carries a classified error.
-    fn execute(&self, mut request: Request) -> ResponseFuture {
-        let timeout = request.timeout_mut().take().or(self.timeout);
-        let chain = Arc::clone(&self.chain);
-        ResponseFuture::new(async move {
-            // A timeout too long to add to the present is no deadline.
-            let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-            let sent = chain.round_trip(request);
-            let response = match deadline {
-                Some(deadline) => match tokio::time::timeout_at(deadline, sent).await {
-                    Ok(result) => result,
-                    Err(_) => return Err(Error::deadline(DEADLINE_PASSED)),
-                },
-                None => sent.await,
-            };
-            let response = response.map_err(|failure| failure.error)?;
-            Ok(body::guard(response, deadline))
-        })
+    fn execute(&self, request: Request) -> ResponseFuture {
+        send_through(Arc::clone(&self.chain), request, self.timeout)
     }
 
     fn start(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
         self.parts.request(method, url)
     }
+}
+
+/// Sends `request` through `chain`, within the request's own timeout or
+/// else `timeout`, as [`AttestedClient::execute`] describes.
+pub(crate) fn send_through(
+    chain: Arc<dyn RoundTrip>,
+    mut request: Request,
+    timeout: Option<Duration>,
+) -> ResponseFuture {
+    let timeout = request.timeout_mut().take().or(timeout);
+    ResponseFuture::new(async move {
+        // A timeout too long to add to the present is no deadline.
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let sent = chain.round_trip(request);
+        let response = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, sent).await {
+                Ok(result) => result,
+                Err(_) => return Err(Error::deadline(DEADLINE_PASSED)),
+            },
+            None => sent.await,
+        };
+        let response = response.map_err(|failure| failure.error)?;
+        Ok(body::guard(response, deadline))
+    })
 }

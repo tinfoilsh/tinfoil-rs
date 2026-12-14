@@ -120,7 +120,7 @@ fn set_body(request: &mut Request, body: Vec<u8>) {
 
 /// A request body that could not be read to its end.
 #[derive(Debug)]
-struct Unread(reqwest::Error);
+pub(crate) struct Unread(pub(crate) reqwest::Error);
 
 impl fmt::Display for Unread {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -136,7 +136,7 @@ impl std::error::Error for Unread {
 
 /// The members of a JSON object in the order of its text, repeated names
 /// included: each name decoded, each value as it is written.
-struct Members<'a>(Vec<(String, &'a RawValue)>);
+pub(crate) struct Members<'a>(pub(crate) Vec<(String, &'a RawValue)>);
 
 impl<'de: 'a, 'a> Deserialize<'de> for Members<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

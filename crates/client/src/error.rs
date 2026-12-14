@@ -135,6 +135,9 @@ struct Inner {
     /// Whether a key rejection left the request unsent because its body
     /// could not be produced again.
     unsent_after_rejection: bool,
+    /// What the client was doing when the error arose, which the message
+    /// puts in front of the cause.
+    context: Option<String>,
     cause: Cause,
     earlier_attempt: Option<Error>,
 }
@@ -253,6 +256,7 @@ impl Error {
                 kind,
                 timeout: false,
                 unsent_after_rejection: false,
+                context: None,
                 cause,
                 earlier_attempt: None,
             }),
@@ -309,6 +313,19 @@ impl Error {
         self.inner.unsent_after_rejection
     }
 
+    /// The same error, with `what` in front of its cause in the message,
+    /// before a context that it already has. Its kind, its marks, its
+    /// source and its earlier attempt stay as they are.
+    pub(crate) fn during(self, what: impl Into<String>) -> Self {
+        let what = what.into();
+        self.rebuild(|inner| {
+            inner.context = Some(match inner.context.take() {
+                Some(context) => format!("{what}: {context}"),
+                None => what,
+            });
+        })
+    }
+
     /// The same error, with the failure of the attempt before it attached.
     pub(crate) fn after(self, earlier: Error) -> Self {
         self.rebuild(|inner| inner.earlier_attempt = Some(earlier))
@@ -352,9 +369,13 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} error: ", self.inner.kind)?;
+        if let Some(context) = &self.inner.context {
+            write!(f, "{context}: ")?;
+        }
         match &self.inner.cause {
-            Cause::Message(message) => write!(f, "{} error: {message}", self.inner.kind),
-            Cause::Source(source) => write!(f, "{} error: {source}", self.inner.kind),
+            Cause::Message(message) => f.write_str(message),
+            Cause::Source(source) => write!(f, "{source}"),
         }
     }
 }
@@ -365,6 +386,9 @@ impl fmt::Debug for Error {
         debug.field("kind", &self.inner.kind);
         if self.inner.timeout {
             debug.field("timeout", &true);
+        }
+        if let Some(context) = &self.inner.context {
+            debug.field("context", context);
         }
         match &self.inner.cause {
             Cause::Message(message) => debug.field("message", message),
@@ -459,6 +483,22 @@ mod tests {
             shared.earlier_attempt().map(Error::to_string).as_deref(),
             Some("attestation error: first")
         );
+    }
+
+    #[test]
+    fn a_context_goes_in_front_of_the_cause_and_keeps_the_source() {
+        let io = std::io::Error::other("connection reset");
+        let error = Error::wrap(ErrorKind::Network, io)
+            .timed_out()
+            .during("verifying replica a.example")
+            .during("following the gateway");
+        assert_eq!(
+            error.to_string(),
+            "network error: following the gateway: verifying replica a.example: connection reset"
+        );
+        assert!(error.is_timeout());
+        assert!(error.source().is_some_and(|s| s.is::<std::io::Error>()));
+        assert!(format!("{error:?}").contains("verifying replica a.example"));
     }
 
     #[test]

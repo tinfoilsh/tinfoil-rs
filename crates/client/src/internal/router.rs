@@ -183,8 +183,20 @@ where
 /// the excluded hosts, each encoded as a query value and joined by
 /// commas.
 pub(crate) fn attestation_url(base: &Url, nonce: &[u8; NONCE_SIZE], exclude: &[String]) -> Url {
+    selection_url(base, ROUTER_ATTESTATION_PATH, nonce, exclude)
+}
+
+/// Where an endpoint at `base`, whose path ends in `/`, is asked to select
+/// an enclave and to answer with its document: `path` joined under the
+/// base's path, with the query of [`attestation_url`].
+pub(crate) fn selection_url(
+    base: &Url,
+    path: &str,
+    nonce: &[u8; NONCE_SIZE],
+    exclude: &[String],
+) -> Url {
     let mut url = base.clone();
-    let path = format!("{}{ROUTER_ATTESTATION_PATH}", url.path());
+    let path = format!("{}{path}", url.path());
     url.set_path(&path);
     let mut query = format!("nonce={}", fetch::lower_hex(nonce));
     if !exclude.is_empty() {
