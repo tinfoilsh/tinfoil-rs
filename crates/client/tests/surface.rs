@@ -653,8 +653,9 @@ async fn a_gateway_client_is_built_without_io_and_stays_on_its_gateway() {
 }
 
 #[tokio::test]
-async fn a_gateway_that_does_not_serve_a_model_is_a_configuration_error() {
-    let (host, accepted) = http_server("404 Not Found", "").await;
+async fn a_gateway_that_does_not_serve_a_model_answers_the_request_itself() {
+    const NOT_SERVED: &str = r#"{"error":{"message":"model not found"}}"#;
+    let (host, accepted) = http_server("404 Not Found", NOT_SERVED).await;
     let client = GatewayHttpClient::builder()
         .url(format!("http://{host}/"))
         .build()
@@ -669,13 +670,26 @@ async fn a_gateway_that_does_not_serve_a_model_is_a_configuration_error() {
         .bearer_auth("key")
         .json(&serde_json::json!({"model": "unserved", "messages": []}))
         .send();
-    let error = tokio::time::timeout(PATIENCE, request)
+    let response = tokio::time::timeout(PATIENCE, request)
+        .await
+        .expect("the gateway answers in time")
+        .expect("the gateway's answer");
+    assert_eq!(response.status(), 404);
+    let body = tokio::time::timeout(PATIENCE, response.text())
+        .await
+        .expect("the body arrives in time")
+        .expect("a body");
+    assert_eq!(body, NOT_SERVED);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert!(client.replicas().is_empty());
+
+    // A verification that no request started has no response to return.
+    let error = tokio::time::timeout(PATIENCE, client.ensure_verified("unserved"))
         .await
         .expect("the gateway answers in time")
         .expect_err("no replica");
     assert_eq!(error.kind(), ErrorKind::Configuration, "{error}");
     assert!(error.to_string().contains("unserved"), "{error}");
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

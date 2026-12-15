@@ -291,7 +291,7 @@ impl Fake {
                         nth => Some(world.projects[nth - 1].to_owned()),
                     };
                     let selected = match &world.unselectable {
-                        Some(failure) => Err(failure.clone()),
+                        Some(failure) => Err(failure.clone().into()),
                         None => Ok(Selected {
                             label: label.to_owned(),
                             entry: CatalogEntry {
@@ -535,12 +535,12 @@ async fn a_selected_replica_that_fails_verification_is_excluded_from_the_next() 
 
 #[tokio::test(start_paused = true)]
 async fn a_selection_that_fails_fails_the_request() {
-    let unserved = Fake::selecting(&["first"], &[]);
-    unserved.world.lock().unwrap().unselectable =
-        Some(Error::configuration("the model is not served"));
-    let error = unserved.request("Bearer one", "").await.unwrap_err();
+    let unsendable = Fake::selecting(&["first"], &[]);
+    unsendable.world.lock().unwrap().unselectable =
+        Some(Error::configuration("the model cannot be sent"));
+    let error = unsendable.request("Bearer one", "").await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Configuration);
-    assert_eq!(unserved.world(|world| world.selections.len()), 1);
+    assert_eq!(unsendable.world(|world| world.selections.len()), 1);
 
     let unreachable = Fake::selecting(&["first"], &[]);
     unreachable.world.lock().unwrap().unselectable = Some(Error::network("no route"));

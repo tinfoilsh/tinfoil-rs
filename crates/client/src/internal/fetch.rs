@@ -319,20 +319,40 @@ pub(crate) async fn get_bounded_with_headers(
     timeout: Duration,
     what: &'static str,
 ) -> Result<(Vec<u8>, HeaderMap), Error> {
-    get_bounded_sending(client, url, HeaderMap::new(), limit, timeout, what).await
+    let answer = get_bounded_sending(
+        client,
+        url,
+        HeaderMap::new(),
+        |_| false,
+        limit,
+        timeout,
+        what,
+    )
+    .await?;
+    Ok((answer.body, answer.headers))
+}
+
+/// The final response of a fetch.
+#[derive(Debug)]
+pub(crate) struct Answer {
+    pub(crate) status: reqwest::StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Vec<u8>,
 }
 
 /// [`get_bounded_with_headers`], with `request` among the request's
-/// headers. The error for a final status above 299 has a [`StatusError`]
-/// as its source.
+/// headers. A final status above 299 that `answers` holds for is no error:
+/// the response is returned like any other, its body within the same
+/// bounds.
 pub(crate) async fn get_bounded_sending(
     client: &Client,
     url: Url,
     request: HeaderMap,
+    answers: fn(reqwest::StatusCode) -> bool,
     limit: usize,
     timeout: Duration,
     what: &'static str,
-) -> Result<(Vec<u8>, HeaderMap), Error> {
+) -> Result<Answer, Error> {
     let host = url.host_str().unwrap_or_default().to_owned();
     let fetch = async {
         let mut response = client
@@ -344,15 +364,10 @@ pub(crate) async fn get_bounded_sending(
             .await
             .map_err(from_reqwest)?;
         let status = response.status();
-        if status.as_u16() > 299 {
-            return Err(Error::wrap(
-                ErrorKind::Network,
-                StatusError {
-                    what,
-                    host: host.clone(),
-                    status,
-                },
-            ));
+        if status.as_u16() > 299 && !answers(status) {
+            return Err(Error::network(format!(
+                "fetching the {what} from {host}: HTTP {status}"
+            )));
         }
         let too_large = || Error::network(format!("the {what} from {host} exceeds {limit} bytes"));
         let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
@@ -370,7 +385,11 @@ pub(crate) async fn get_bounded_sending(
             }
             body.extend_from_slice(&chunk);
         }
-        Ok((body, headers))
+        Ok(Answer {
+            status,
+            headers,
+            body,
+        })
     };
     match tokio::time::timeout(timeout, fetch).await {
         Ok(result) => result,
@@ -381,27 +400,6 @@ pub(crate) async fn get_bounded_sending(
         .timed_out()),
     }
 }
-
-/// The cause of the network error for a fetch whose final response has a
-/// status above 299.
-#[derive(Debug)]
-pub(crate) struct StatusError {
-    what: &'static str,
-    host: String,
-    pub(crate) status: reqwest::StatusCode,
-}
-
-impl std::fmt::Display for StatusError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "fetching the {} from {}: HTTP {}",
-            self.what, self.host, self.status
-        )
-    }
-}
-
-impl std::error::Error for StatusError {}
 
 /// A `reqwest` failure as a network error, marked when it is a timeout.
 fn from_reqwest(error: reqwest::Error) -> Error {

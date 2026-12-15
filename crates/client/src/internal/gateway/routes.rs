@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use reqwest::{StatusCode, Url};
 use sha2::{Digest, Sha256};
 
 use crate::error::Error;
@@ -195,9 +195,46 @@ pub(crate) struct Selected {
     pub(crate) document: Vec<u8>,
 }
 
+/// Why a [`Selection`] gave no replica.
+#[derive(Debug)]
+pub(crate) enum Unselected {
+    /// The gateway refused to select one: it answered with a `4xx` or a
+    /// `5xx`, such as `404` for a model that it does not serve and `503`
+    /// for one without a healthy replica. The answer is the gateway's
+    /// answer to the request that the selection was made for, and is
+    /// untrusted.
+    Refused(Box<fetch::Answer>),
+    /// The selection failed.
+    Failed(Error),
+}
+
+impl From<Error> for Unselected {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl Unselected {
+    /// The error of a verification of `model` that no request started,
+    /// which has no response to return a refusal as: a configuration
+    /// error for a `404`, and a network error for any other refusal.
+    pub(crate) fn into_error(self, model: &str) -> Error {
+        match self {
+            Self::Failed(error) => error,
+            Self::Refused(answer) if answer.status == StatusCode::NOT_FOUND => {
+                Error::configuration(format!("the model {model:?} is not served by the gateway"))
+            }
+            Self::Refused(answer) => Error::network(format!(
+                "the gateway refused to select a replica of the model {model:?}: HTTP {}",
+                answer.status
+            )),
+        }
+    }
+}
+
 /// Asks a gateway to select a replica.
 pub(crate) type Select =
-    Arc<dyn Fn(Selection) -> BoxFuture<Result<Selected, Error>> + Send + Sync + 'static>;
+    Arc<dyn Fn(Selection) -> BoxFuture<Result<Selected, Unselected>> + Send + Sync + 'static>;
 
 /// [`select`] at the gateway at `gateway_url`.
 pub(crate) fn select_at(gateway_url: Url) -> Select {
@@ -222,12 +259,12 @@ fn selection_request_url(gateway_url: &Url, nonce: &[u8; NONCE_SIZE], exclude: &
 ///
 /// The request carries the SDK's identity headers and the bounds of an
 /// attestation fetch, and follows no redirect, since it carries the
-/// caller's credential. A `404` means that the gateway does not serve the
-/// model, which is a configuration error. Every other failure is a
-/// network error: a failure to fetch, any other status above 299, a body
-/// over the limit, and a label that is missing, repeated or not a host
-/// with an optional port.
-async fn select(gateway_url: &Url, selection: Selection) -> Result<Selected, Error> {
+/// caller's credential. A `4xx` or a `5xx` is the gateway's refusal
+/// ([`Unselected::Refused`]), with its headers and its body. Every other
+/// failure is a network error: a failure to fetch, any other status above
+/// 299, a body over the limit, and a label that is missing, repeated or
+/// not a host with an optional port.
+async fn select(gateway_url: &Url, selection: Selection) -> Result<Selected, Unselected> {
     let url = selection_request_url(gateway_url, &selection.nonce, &selection.exclude);
     let model = HeaderValue::from_bytes(selection.model.as_bytes())
         .map_err(|_| Error::configuration("the model of the request cannot be sent in a header"))?;
@@ -240,27 +277,22 @@ async fn select(gateway_url: &Url, selection: Selection) -> Result<Selected, Err
         request.insert(CACHE_PREFIX_HEADER, prefix);
     }
     let client = fetch::credentialed_client_for(&url)?;
-    let fetched = fetch::get_bounded_sending(
+    let answer = fetch::get_bounded_sending(
         &client,
         url,
         request,
+        refuses,
         fetch::MAX_DOCUMENT_BYTES,
         fetch::FETCH_TIMEOUT,
         "replica attestation document",
     )
-    .await;
-    let (document, answer) = match fetched {
-        Ok(fetched) => fetched,
-        Err(error) if not_served(&error) => {
-            return Err(Error::configuration(format!(
-                "the model {:?} is not served by the gateway",
-                selection.model
-            )));
-        }
-        Err(error) => return Err(error),
-    };
-    let label = selected_label(&answer)?;
+    .await?;
+    if refuses(answer.status) {
+        return Err(Unselected::Refused(Box::new(answer)));
+    }
+    let label = selected_label(&answer.headers)?;
     let project = answer
+        .headers
         .get(PROJECT_HEADER)
         .and_then(|project| project.to_str().ok())
         .map(str::to_owned);
@@ -270,15 +302,14 @@ async fn select(gateway_url: &Url, selection: Selection) -> Result<Selected, Err
             hosts: vec![label.clone()],
         },
         label,
-        document,
+        document: answer.body,
     })
 }
 
-/// Whether a fetch failed because the gateway answered `404`.
-fn not_served(error: &Error) -> bool {
-    std::error::Error::source(error)
-        .and_then(|source| source.downcast_ref::<fetch::StatusError>())
-        .is_some_and(|status| status.status == reqwest::StatusCode::NOT_FOUND)
+/// Whether a gateway that answers a selection with `status` refuses to
+/// select a replica.
+fn refuses(status: StatusCode) -> bool {
+    status.is_client_error() || status.is_server_error()
 }
 
 /// The label of the replica that a replica attestation response names. A

@@ -223,6 +223,15 @@ fn answer(status: &str, headers: &[(&str, &str)], body: &str) -> String {
     answer
 }
 
+/// The error of a selection that failed.
+fn failure(selected: Result<Selected, Unselected>) -> Error {
+    match selected {
+        Err(Unselected::Failed(error)) => error,
+        Err(Unselected::Refused(answer)) => panic!("a refusal: {answer:?}"),
+        Ok(selected) => panic!("the replica {:?}", selected.label),
+    }
+}
+
 fn selection(exclude: &[&str]) -> Selection {
     Selection {
         model: "m".to_owned(),
@@ -317,14 +326,10 @@ async fn an_answer_without_one_valid_label_is_a_network_error() {
             "an empty label",
             answer("200 OK", &[("X-Tinfoil-Seal", "")], "document"),
         ),
-        (
-            "an error status",
-            answer("503 Service Unavailable", &[("X-Tinfoil-Seal", "a")], ""),
-        ),
     ];
     for (case, answer) in cases {
         let (url, _, accepted) = gateway(answer).await;
-        let error = select(&url, selection(&[])).await.err().expect(case);
+        let error = failure(select(&url, selection(&[])).await);
         assert_eq!(error.kind(), ErrorKind::Network, "{case}: {error}");
         assert_eq!(accepted.load(Ordering::SeqCst), 1, "{case}");
     }
@@ -357,7 +362,7 @@ async fn a_redirect_of_a_selection_is_a_network_error_and_is_not_followed() {
                 "",
             );
             let (url, seen, reached) = gateway(redirect).await;
-            let error = select(&url, selection(&[])).await.err().expect(status);
+            let error = failure(select(&url, selection(&[])).await);
             assert_eq!(error.kind(), ErrorKind::Network, "{status} {location}");
             assert_eq!(
                 reached.load(Ordering::SeqCst),
@@ -375,10 +380,35 @@ async fn a_redirect_of_a_selection_is_a_network_error_and_is_not_followed() {
     assert!(sent_elsewhere.lock().unwrap().is_empty());
 }
 
+/// A `4xx` or a `5xx` is the gateway's answer to the request that the
+/// selection was made for, and an error only for a verification that no
+/// request started.
 #[tokio::test]
-async fn a_model_that_the_gateway_does_not_serve_is_a_configuration_error() {
-    let (url, _, _) = gateway(answer("404 Not Found", &[], "{}")).await;
-    let error = select(&url, selection(&[])).await.err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::Configuration);
-    assert!(error.to_string().contains(r#"the model "m""#), "{error}");
+async fn an_error_status_is_the_gateways_refusal_with_its_headers_and_its_body() {
+    let cases = [
+        ("404 Not Found", ErrorKind::Configuration),
+        ("401 Unauthorized", ErrorKind::Network),
+        ("503 Service Unavailable", ErrorKind::Network),
+    ];
+    for (status, kind) in cases {
+        let body = format!(r#"{{"error":{{"message":"{status}"}}}}"#);
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("Retry-After", "7"),
+            ("X-Tinfoil-Seal", "a"),
+        ];
+        let (url, _, accepted) = gateway(answer(status, &headers, &body)).await;
+        let Err(Unselected::Refused(refused)) = select(&url, selection(&[])).await else {
+            panic!("{status}: no refusal");
+        };
+        assert_eq!(status, refused.status.to_string());
+        assert_eq!(refused.headers["content-type"], "application/json");
+        assert_eq!(refused.headers["retry-after"], "7");
+        assert_eq!(refused.body, body.as_bytes());
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "{status}");
+
+        let error = Unselected::Refused(refused).into_error("m");
+        assert_eq!(error.kind(), kind, "{status}: {error}");
+        assert!(error.to_string().contains(r#"the model "m""#), "{error}");
+    }
 }

@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderValue};
-use reqwest::{Method, Request, Response, StatusCode, Url};
+use reqwest::{Method, Request, Response, ResponseBuilderExt, StatusCode, Url};
 
 use crate::error::{Error, ErrorKind};
 use crate::internal::BoxFuture;
@@ -45,7 +45,7 @@ mod shape;
 use catalog::{Catalog, Pins, ReplicaKey};
 use kept::{Kept, MAX_REPLICAS};
 use replica::{EnclaveFor, Replica};
-use routes::{Caller, MAX_SELECTIONS, Routes, SEAL_HEADER, Select, Selection, rank};
+use routes::{Caller, MAX_SELECTIONS, Routes, SEAL_HEADER, Select, Selection, Unselected, rank};
 use shape::{CACHE_PREFIX_HEADER, MODEL_HEADER, shape};
 
 #[cfg(test)]
@@ -109,6 +109,12 @@ pub(crate) struct Config<V: Evidence> {
 ///   answer's project resolves to ([`Pins::resolve`]) before it seals
 ///   anything to the replica. A replica that fails is excluded from the
 ///   next selection, for [`MAX_SELECTIONS`] answers at most.
+/// - **Refusals.** A `4xx` or a `5xx` with which the gateway answers the
+///   selection for a request is its answer to that request
+///   ([`Unselected::Refused`]): it is returned as the request's response,
+///   which nothing authenticates, and nothing is verified or sealed. A
+///   verification that no request started fails instead
+///   ([`Unselected::into_error`]).
 /// - **Seal redirects.** A `412` that names another replica in
 ///   [`SEAL_HEADER`] than the one that the body was sealed to is followed:
 ///   the named replica is verified under the request's policy, the same
@@ -261,7 +267,11 @@ impl<V: Evidence> Gateway<V> {
             }
             Source::Gateway { routes, .. } => {
                 for _ in 0..MAX_SELECTIONS {
-                    let replica = self.inner.candidate(&caller, &wanted).await?;
+                    let replica = self
+                        .inner
+                        .candidate(&caller, &wanted)
+                        .await
+                        .map_err(|unselected| unselected.into_error(model))?;
                     if !again {
                         return replica.ensure_verified().await;
                     }
@@ -316,6 +326,21 @@ fn require_model(model: &str) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+/// The response of a request to `url` that the gateway refused to select a
+/// replica for: the status, the headers and the body of the gateway's
+/// `answer`, which nothing authenticates.
+fn refusal(answer: fetch::Answer, url: Url) -> Result<Response, Failure> {
+    let mut builder = http::Response::builder().status(answer.status);
+    if let Some(headers) = builder.headers_mut() {
+        *headers = answer.headers;
+    }
+    builder
+        .url(url)
+        .body(reqwest::Body::from(answer.body))
+        .map(Response::from)
+        .map_err(|error| Error::wrap(ErrorKind::Network, error).into())
 }
 
 /// The error for a model whose entry lists no replica, which
@@ -392,7 +417,11 @@ impl<V: Evidence> Inner<V> {
     /// gateway it is the first that verifies of the replicas that the
     /// gateway named for the caller, in the same order, and with none of
     /// those the replica that the gateway selects.
-    async fn candidate(&self, caller: &Caller, wanted: &Wanted) -> Result<Arc<Replica<V>>, Error> {
+    async fn candidate(
+        &self,
+        caller: &Caller,
+        wanted: &Wanted,
+    ) -> Result<Arc<Replica<V>>, Unselected> {
         let (select, routes) = match &self.config.source {
             Source::Catalog(source) => {
                 let mut failure = None;
@@ -403,7 +432,7 @@ impl<V: Evidence> Inner<V> {
                         Err(error) => failure = Some(error),
                     }
                 }
-                return Err(failure.unwrap_or_else(|| no_replica(&wanted.model)));
+                return Err(failure.unwrap_or_else(|| no_replica(&wanted.model)).into());
             }
             Source::Gateway { select, routes } => (select, routes),
         };
@@ -432,14 +461,15 @@ impl<V: Evidence> Inner<V> {
     /// from the next selection; after [`MAX_SELECTIONS`] answers the last
     /// failure is the result. An answer that names a
     /// label again under another project is another replica, which is
-    /// tried under that project.
+    /// tried under that project. A refusal of the gateway ends the
+    /// selection.
     async fn selected(
         &self,
         select: &Select,
         routes: &Routes,
         caller: &Caller,
         wanted: &Wanted,
-    ) -> Result<Arc<Replica<V>>, Error> {
+    ) -> Result<Arc<Replica<V>>, Unselected> {
         let mut exclude = Vec::new();
         let mut failure = None;
         for _ in 0..MAX_SELECTIONS {
@@ -466,7 +496,7 @@ impl<V: Evidence> Inner<V> {
                 && let Err(error) = replica.verify_document(&selected.document, &nonce)
             {
                 if error.kind() == ErrorKind::Configuration {
-                    return Err(error);
+                    return Err(error.into());
                 }
                 failure = Some(error.during(format!(
                     "verifying the replica {:?} that the gateway selected",
@@ -478,7 +508,7 @@ impl<V: Evidence> Inner<V> {
             routes.learn(caller, replica.key());
             return Ok(replica);
         }
-        Err(failure.unwrap_or_else(|| no_replica(&wanted.model)))
+        Err(failure.unwrap_or_else(|| no_replica(&wanted.model)).into())
     }
 
     /// Shapes `request`, seals it to a replica of its caller, and follows
@@ -510,7 +540,11 @@ impl<V: Evidence> Inner<V> {
             prefix,
         };
         let caller = Caller::new(&wanted.model, wanted.authorization.as_ref());
-        let mut replica = self.candidate(&caller, &wanted).await?;
+        let mut replica = match self.candidate(&caller, &wanted).await {
+            Ok(replica) => replica,
+            Err(Unselected::Refused(answer)) => return refusal(*answer, request.url().clone()),
+            Err(Unselected::Failed(error)) => return Err(error.into()),
+        };
         // A body in memory, or none, can be sent again.
         let replayable = request.body().is_none_or(|body| body.as_bytes().is_some());
         let mut request = Some(request);

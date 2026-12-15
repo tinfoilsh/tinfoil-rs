@@ -263,6 +263,108 @@ async fn tokens_of_one_subject_share_a_cache_scope_and_nothing_else() {
     }
 }
 
+/// The gateway's refusal to select a replica is its answer to the request:
+/// the caller gets it as the response, and nothing is verified or sealed.
+/// A verification that no request started has no response, and fails.
+#[tokio::test]
+async fn a_refusal_to_select_a_replica_is_the_response_of_the_request() {
+    const NOT_SERVED: &str = r#"{"error":{"message":"model not found","code":"model_not_found"}}"#;
+    const UNAVAILABLE: &str = r#"{"error":{"message":"no healthy replica","code":"unavailable"}}"#;
+    let cases = [
+        (StatusCode::NOT_FOUND, NOT_SERVED, ErrorKind::Configuration),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            UNAVAILABLE,
+            ErrorKind::Network,
+        ),
+    ];
+    for (status, body, unverified) in cases {
+        let hpke = key(7);
+        let server = serve(&hpke, move |_| {
+            Reply::ok(body)
+                .status(status.as_u16())
+                .header("content-type", "application/json")
+                .header("retry-after", "7")
+                .plaintext()
+        })
+        .await;
+        let client = client(&server, &hpke, None);
+        let response = client.execute(chat(&server)).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()["retry-after"], "7");
+        assert_eq!(response.text().await.unwrap(), body);
+
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1, "{status}: {seen:?}");
+        assert!(
+            seen[0]
+                .target
+                .starts_with("/mount/replica-attestation?nonce="),
+            "{status}: {}",
+            seen[0].target
+        );
+        assert_eq!(seen[0].header("authorization"), Some(CALLER));
+        assert!(!seen[0].sealed);
+        assert!(client.replicas().is_empty(), "{status}");
+
+        // Where the client has not yet guarded the body, the response
+        // names the request that it answers.
+        let request = chat(&server);
+        let url = request.url().clone();
+        let unguarded = client.chain.round_trip(request).await.unwrap();
+        assert_eq!((unguarded.status(), unguarded.url()), (status, &url));
+
+        for error in [
+            client.ensure_verified(MODEL).await.unwrap_err(),
+            client.reverify(MODEL).await.unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), unverified, "{status}: {error}");
+            assert!(error.to_string().contains(MODEL), "{error}");
+        }
+        assert!(client.replicas().is_empty(), "{status}");
+    }
+}
+
+/// A redirect of the selection is not the gateway's answer to the request:
+/// the selection carries the credential, and fails.
+#[tokio::test]
+async fn a_redirect_of_the_selection_fails_the_request() {
+    let hpke = key(8);
+    let server = serve(&hpke, |seen| {
+        if seen.target.starts_with("/mount/replica-attestation?") {
+            Reply::ok("moved")
+                .status(307)
+                .header("location", "/mount/elsewhere")
+                .plaintext()
+        } else {
+            Reply::ok("the answer of a redirect's target").plaintext()
+        }
+    })
+    .await;
+    let client = client(&server, &hpke, None);
+    let error = client.execute(chat(&server)).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Network, "{error}");
+    assert_eq!(server.seen().len(), 1, "the redirect is not followed");
+}
+
+#[tokio::test]
+async fn a_request_that_names_no_model_reaches_no_gateway() {
+    let hpke = key(9);
+    let server = serve(&hpke, |_| Reply::ok("an answer").plaintext()).await;
+    let client = client(&server, &hpke, None);
+    for body in [r#"{"messages":[]}"#, r#"{"model":7}"#, "[]", "not JSON"] {
+        let mut request = json(server.url("mount/v1/chat/completions").as_str(), body);
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, HeaderValue::from_static(CALLER));
+        let error = client.execute(request).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Configuration, "{body}: {error}");
+        assert!(error.to_string().contains("names no model"), "{error}");
+    }
+    assert_eq!(server.accepted(), 0, "nothing is sent to the gateway");
+}
+
 #[tokio::test]
 async fn a_seal_redirect_fetches_the_named_replicas_document_through_the_gateway() {
     let hpke = key(2);
