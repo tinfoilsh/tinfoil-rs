@@ -63,6 +63,15 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// With a [`catalog`](GatewayHttpClientBuilder::catalog), the client
 /// selects among the replicas that the catalog lists instead.
 ///
+/// When the gateway refuses to select a replica, with a `4xx` or a `5xx`
+/// such as `404` for a model that it does not serve or `503` for one
+/// without a healthy replica, its answer is the response of the request,
+/// with its status, its headers and its body: the client verifies and
+/// seals nothing, and returns no error. The answer is the gateway's own
+/// and is not attested, like its rejection of a sealed request. A refusal
+/// that follows a replica that failed verification for the request does
+/// not replace that failure: the request fails with it.
+///
 /// The client keeps the verification and the connections of at most 256
 /// replicas, whichever models and credentials they serve, and among them
 /// the replicas that failed verification. For one more it gives up the
@@ -122,11 +131,13 @@ impl GatewayHttpClient {
     /// without a credential; with a catalog, the model's replicas are
     /// tried in an order that is fixed for the model.
     ///
-    /// The errors are those of a request for the model: a configuration
-    /// error for a model that the gateway does not serve or that names no
-    /// `tinfoil-inference` project, and the failure of the verification
-    /// otherwise. The `timeout` option bounds the call. The report is a
-    /// copy for the caller to keep.
+    /// The errors are a configuration error for a model that the gateway
+    /// does not serve (it answers `404`) or that names no
+    /// `tinfoil-inference` project, a network error for any other error
+    /// status of the gateway, and the failure of the verification
+    /// otherwise. A request gets such an answer of the gateway as its
+    /// response instead. The `timeout` option bounds the call. The report
+    /// is a copy for the caller to keep.
     ///
     /// # Cancel safety
     ///
