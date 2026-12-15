@@ -159,6 +159,165 @@ async fn the_cache_scope_uses_the_bearer_credential() {
     assert_ne!(no_key_prefix, other_prefix);
 }
 
+/// The tokens of the client specification: two access tokens whose subject
+/// is the credential of its vector, and a token of another type with the
+/// salt that it gives.
+const SPEC_TOKEN: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl";
+const SPEC_MEDIA_TYPE_TOKEN: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU";
+const SPEC_TYPED_JWT: &str =
+    "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkifQ.c2lnbmF0dXJl";
+const SPEC_TYPED_JWT_SALT: &str = "wS6mF4GzU9UiBmthT1fFGDhL0PAgBaPW2pGIs1BID9k";
+
+/// The prefix input of [`SPEC_BODY`]: its `prompt_cache_key`, no tools, no
+/// system message and its user message, each behind its length.
+const SPEC_INPUT: &[u8] = b"\0\0\0\x04spec\0\0\0\0\0\0\0\0\0\0\0\x09\0\0\0\x05hello";
+
+/// A header, a payload and a third part that make an access token of the
+/// subject `test-api-key`.
+const TOKEN_HEADER: &str = r#"{"alg":"ES256","typ":"at+jwt"}"#;
+const TOKEN_PAYLOAD: &str = r#"{"sub":"test-api-key"}"#;
+const TOKEN_SIGNATURE: &str = "c2lnbmF0dXJl";
+
+/// A token of `header` and `payload`, each encoded, and a third part that
+/// is taken as it is.
+fn token(header: &str, payload: &str, signature: &str) -> String {
+    format!(
+        "{}.{}.{signature}",
+        URL_SAFE_NO_PAD.encode(header),
+        URL_SAFE_NO_PAD.encode(payload)
+    )
+}
+
+/// The cache salt and the cache prefix of [`SPEC_BODY`] under
+/// [`SPEC_SECRET`] for `identity`, derived apart from [`shape`].
+fn spec_scope_of(identity: &str) -> (String, Option<String>) {
+    let derived = |info| derive(SPEC_SECRET.as_bytes(), identity.as_bytes(), info).unwrap();
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &derived(CACHE_ROUTE_INFO));
+    (
+        URL_SAFE_NO_PAD.encode(derived(CACHE_SALT_INFO)),
+        Some(lower_hex(hmac::sign(&key, SPEC_INPUT).as_ref())),
+    )
+}
+
+#[tokio::test]
+async fn the_cache_scope_of_an_access_token_is_its_subjects() {
+    let cases = [
+        ("the type at+jwt", SPEC_TOKEN.to_owned()),
+        (
+            "the type application/AT+JWT, other claims and another signature",
+            SPEC_MEDIA_TYPE_TOKEN.to_owned(),
+        ),
+        (
+            "another signature alone",
+            token(TOKEN_HEADER, TOKEN_PAYLOAD, "YW5vdGhlcg"),
+        ),
+        (
+            "a last character with bits of no byte",
+            token(TOKEN_HEADER, TOKEN_PAYLOAD, "YW5vdGhlch"),
+        ),
+        (
+            "a subject that is repeated",
+            token(
+                TOKEN_HEADER,
+                r#"{"sub":"other-api-key","sub":"test-api-key"}"#,
+                TOKEN_SIGNATURE,
+            ),
+        ),
+    ];
+    for (name, credential) in cases {
+        let authorization = format!("Bearer {credential}");
+        let (salt, prefix) = scope(SPEC_SECRET, &authorization, SPEC_BODY).await;
+        assert_eq!(salt, SPEC_SALT, "{name}");
+        assert_eq!(prefix.as_deref(), Some(SPEC_PREFIX), "{name}");
+    }
+
+    let other = token(TOKEN_HEADER, r#"{"sub":"other-api-key"}"#, TOKEN_SIGNATURE);
+    assert_eq!(
+        scope(SPEC_SECRET, &format!("Bearer {other}"), SPEC_BODY).await,
+        scope(SPEC_SECRET, "Bearer other-api-key", SPEC_BODY).await,
+        "another subject has its own salt and its own prefix"
+    );
+}
+
+#[tokio::test]
+async fn the_cache_scope_of_any_other_credential_is_its_own() {
+    assert_eq!(
+        spec_scope_of("test-api-key"),
+        (SPEC_SALT.to_owned(), Some(SPEC_PREFIX.to_owned())),
+        "the derivation that this test repeats is the one of `shape`"
+    );
+    let typed_jwt = format!("Bearer {SPEC_TYPED_JWT}");
+    let (salt, _) = scope(SPEC_SECRET, &typed_jwt, SPEC_BODY).await;
+    assert_eq!(salt, SPEC_TYPED_JWT_SALT);
+
+    let cases = [
+        ("a type that is not at+jwt", SPEC_TYPED_JWT.to_owned()),
+        (
+            "an empty third part",
+            token(TOKEN_HEADER, TOKEN_PAYLOAD, ""),
+        ),
+        (
+            "a third part that is not base64url",
+            token(TOKEN_HEADER, TOKEN_PAYLOAD, "c2lnbmF0dXJl*"),
+        ),
+        (
+            "a padded third part",
+            token(TOKEN_HEADER, TOKEN_PAYLOAD, "c2k="),
+        ),
+        (
+            "two parts",
+            token(TOKEN_HEADER, TOKEN_PAYLOAD, "")
+                .trim_end_matches('.')
+                .to_owned(),
+        ),
+        (
+            "four parts",
+            token(
+                TOKEN_HEADER,
+                TOKEN_PAYLOAD,
+                &format!("{TOKEN_SIGNATURE}.{TOKEN_SIGNATURE}"),
+            ),
+        ),
+        (
+            "a header that is not JSON",
+            token("not JSON", TOKEN_PAYLOAD, TOKEN_SIGNATURE),
+        ),
+        (
+            "a header without a type",
+            token(r#"{"alg":"ES256"}"#, TOKEN_PAYLOAD, TOKEN_SIGNATURE),
+        ),
+        (
+            "a type under another name",
+            token(r#"{"TYP":"at+jwt"}"#, TOKEN_PAYLOAD, TOKEN_SIGNATURE),
+        ),
+        (
+            "a type that only ends as an access token's",
+            token(r#"{"typ":"text/at+jwt"}"#, TOKEN_PAYLOAD, TOKEN_SIGNATURE),
+        ),
+        (
+            "a payload without a subject",
+            token(TOKEN_HEADER, r#"{"exp":1}"#, TOKEN_SIGNATURE),
+        ),
+        (
+            "an empty subject",
+            token(TOKEN_HEADER, r#"{"sub":""}"#, TOKEN_SIGNATURE),
+        ),
+        (
+            "a subject that is not a string",
+            token(TOKEN_HEADER, r#"{"sub":7}"#, TOKEN_SIGNATURE),
+        ),
+        (
+            "a payload that is not an object",
+            token(TOKEN_HEADER, r#"["sub"]"#, TOKEN_SIGNATURE),
+        ),
+    ];
+    for (name, credential) in cases {
+        let authorization = format!("Bearer {credential}");
+        let got = scope(SPEC_SECRET, &authorization, SPEC_BODY).await;
+        assert_eq!(got, spec_scope_of(&credential), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_request_that_is_not_keyed_gets_the_salt_and_no_prefix() {
     let (salt, prefix) = scope(

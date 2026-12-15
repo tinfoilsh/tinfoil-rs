@@ -2,9 +2,12 @@
 //! reads in place of the sealed body, and the cache salt that the client
 //! derives because no router sits between it and the engine.
 
+use std::borrow::Cow;
+
 use aws_lc_rs::{hkdf, hmac};
 use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -35,7 +38,7 @@ const CACHE_SALT_FIELD: &str = "cache_salt";
 const MODEL_FIELD: &str = "model";
 
 /// What the cache salt and the key of the cache prefix are derived under,
-/// from the secret and the API key.
+/// from the secret and the caller's identity.
 const CACHE_SALT_INFO: &[u8] = b"tinfoil/client-cache-salt/v2";
 const CACHE_ROUTE_INFO: &[u8] = b"tinfoil/client-cache-route/v3";
 
@@ -45,6 +48,27 @@ const DERIVED_BYTES: usize = 32;
 const JSON_MEDIA_TYPE: &str = "application/json";
 const MULTIPART_MEDIA_TYPE: &str = "multipart/form-data";
 const BEARER_SCHEME: &[u8] = b"bearer";
+
+/// An access token is a JWT whose parts [`TOKEN_PART_SEPARATOR`] separates
+/// and whose header names the type [`ACCESS_TOKEN_TYPE`], with or without
+/// [`MEDIA_TYPE_PREFIX`].
+const TOKEN_PART_SEPARATOR: u8 = b'.';
+const ACCESS_TOKEN_TYPE: &str = "at+jwt";
+const MEDIA_TYPE_PREFIX: &str = "application/";
+
+/// The members of a token's header and payload that name its type and its
+/// subject.
+const TOKEN_TYPE_MEMBER: &str = "typ";
+const TOKEN_SUBJECT_MEMBER: &str = "sub";
+
+/// Decodes a part of a token: base64url without padding, whose last
+/// character may hold bits that belong to no byte.
+const TOKEN_PART: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+        .with_decode_allow_trailing_bits(true),
+);
 
 /// Shapes `request` for the gateway, with `secret` as the client's cache
 /// secret. Only a `POST` with a body is shaped, by its media type:
@@ -285,12 +309,12 @@ fn shape_json(
             _ => return Ok(Shaped { model, ..unshaped }),
         },
     };
-    let api_key = bearer_credential(headers);
-    let salt = derive(secret.as_bytes(), api_key, CACHE_SALT_INFO)?;
+    let identity = cache_identity(bearer_credential(headers));
+    let salt = derive(secret.as_bytes(), &identity, CACHE_SALT_INFO)?;
     let prefix =
         match prefix_input(endpoint, member) {
             Some(input) => {
-                let key = derive(secret.as_bytes(), api_key, CACHE_ROUTE_INFO)?;
+                let key = derive(secret.as_bytes(), &identity, CACHE_ROUTE_INFO)?;
                 let key = hmac::Key::new(hmac::HMAC_SHA256, &key);
                 let prefix = lower_hex(hmac::sign(&key, &input).as_ref());
                 Prefix::Derived(HeaderValue::from_str(&prefix).map_err(|_| {
@@ -347,10 +371,54 @@ fn bearer_credential(headers: &HeaderMap) -> &[u8] {
     }
 }
 
-/// `HKDF-SHA256` of `secret` with `api_key` as the salt, for `info`.
-fn derive(secret: &[u8], api_key: &[u8], info: &[u8]) -> Result<[u8; DERIVED_BYTES], Error> {
+/// Whom the cache salt and the cache prefix of a request with `credential`
+/// are derived for: the subject of an access token, so that a caller keeps
+/// both when its token is renewed, and the credential itself otherwise.
+/// Nothing in the token is verified, and the subject authorizes nothing:
+/// the replica verifies the token before it serves the request.
+fn cache_identity(credential: &[u8]) -> Cow<'_, [u8]> {
+    match access_token_subject(credential) {
+        Some(subject) => Cow::Owned(subject.into_bytes()),
+        None => Cow::Borrowed(credential),
+    }
+}
+
+/// The subject of `credential` when it is an access token: three parts, of
+/// which the last encodes at least one byte, the first a JSON object whose
+/// type is that of an access token, and the second a JSON object whose
+/// subject is a string that is not empty.
+fn access_token_subject(credential: &[u8]) -> Option<String> {
+    let parts: Vec<&[u8]> = credential
+        .split(|byte| *byte == TOKEN_PART_SEPARATOR)
+        .collect();
+    let [header, payload, signature] = parts.as_slice() else {
+        return None;
+    };
+    if TOKEN_PART.decode(signature).ok()?.is_empty() {
+        return None;
+    }
+    let token_type = token_member(header, TOKEN_TYPE_MEMBER)?.to_ascii_lowercase();
+    let token_type = token_type
+        .strip_prefix(MEDIA_TYPE_PREFIX)
+        .unwrap_or(&token_type);
+    if token_type != ACCESS_TOKEN_TYPE {
+        return None;
+    }
+    token_member(payload, TOKEN_SUBJECT_MEMBER).filter(|subject| !subject.is_empty())
+}
+
+/// The string member `name` of the JSON object that `part` encodes.
+fn token_member(part: &[u8], name: &str) -> Option<String> {
+    let decoded = TOKEN_PART.decode(part).ok()?;
+    let Members(members) = serde_json::from_slice(&decoded).ok()?;
+    let (_, value) = members.iter().rev().find(|(member, _)| member == name)?;
+    serde_json::from_str(value.get()).ok()
+}
+
+/// `HKDF-SHA256` of `secret` with `identity` as the salt, for `info`.
+fn derive(secret: &[u8], identity: &[u8], info: &[u8]) -> Result<[u8; DERIVED_BYTES], Error> {
     let mut derived = [0u8; DERIVED_BYTES];
-    hkdf::Salt::new(hkdf::HKDF_SHA256, api_key)
+    hkdf::Salt::new(hkdf::HKDF_SHA256, identity)
         .extract(secret)
         .expand(&[info], hkdf::HKDF_SHA256)
         .and_then(|output| output.fill(&mut derived))
