@@ -42,9 +42,12 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// `X-Tinfoil-Model` header, taken from the JSON body or from the `model`
 /// field of a multipart upload, and sends a cache prefix that the gateway
 /// keeps conversations on one replica by, in `X-Tinfoil-Cache-Prefix`: an
-/// HMAC, under a key derived from the cache secret and the API key, of
-/// what the prompt starts with. The gateway cannot compute a prefix or
-/// link one to a prompt without the secret.
+/// HMAC, under a key derived from the cache secret and the caller's
+/// identity, of what the prompt starts with. The identity is the API key,
+/// or the subject of an API key that is an access token (a JWT of the
+/// type `at+jwt`): the client reads it without verifying the token, so
+/// that a caller keeps its cache when its token is renewed. The gateway
+/// cannot compute a prefix or link one to a prompt without the secret.
 ///
 /// [`build`](GatewayHttpClientBuilder::build) does no network I/O. On a
 /// model's first request the client asks the gateway to select a replica,
