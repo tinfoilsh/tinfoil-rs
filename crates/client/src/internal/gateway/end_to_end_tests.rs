@@ -326,6 +326,40 @@ async fn a_refusal_to_select_a_replica_is_the_response_of_the_request() {
     }
 }
 
+/// A refusal does not replace the failure of a replica that the gateway
+/// selected before, for a request or for a verification that no request
+/// started.
+#[tokio::test]
+async fn a_refusal_after_a_replica_failed_verification_does_not_replace_the_failure() {
+    let hpke = key(10);
+    let server = serve(&hpke, |seen| {
+        if query(&seen.target, "exclude").is_some() {
+            Reply::ok(r#"{"error":{"message":"no healthy replica"}}"#)
+                .status(503)
+                .header("retry-after", "7")
+                .plaintext()
+        } else {
+            Reply::ok("the document of another replica")
+                .header("x-tinfoil-seal", ONE)
+                .header("x-tinfoil-project", PROJECT)
+                .plaintext()
+        }
+    })
+    .await;
+    let client = client(&server, &hpke, None);
+    let error = client.execute(chat(&server)).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
+    assert!(error.to_string().contains(ONE), "{error}");
+    let seen = server.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(query(&seen[0].target, "exclude"), None);
+    assert_eq!(query(&seen[1].target, "exclude").as_deref(), Some(ONE));
+
+    let error = client.ensure_verified(MODEL).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Attestation, "{error}");
+    assert_eq!(server.seen().len(), 4);
+}
+
 /// A redirect of the selection is not the gateway's answer to the request:
 /// the selection carries the credential, and fails.
 #[tokio::test]

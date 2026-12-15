@@ -114,7 +114,9 @@ pub(crate) struct Config<V: Evidence> {
 ///   ([`Unselected::Refused`]): it is returned as the request's response,
 ///   which nothing authenticates, and nothing is verified or sealed. A
 ///   verification that no request started fails instead
-///   ([`Unselected::into_error`]).
+///   ([`Unselected::into_error`]). A refusal that follows a replica that
+///   failed verification does not replace that failure, which is the
+///   result.
 /// - **Seal redirects.** A `412` that names another replica in
 ///   [`SEAL_HEADER`] than the one that the body was sealed to is followed:
 ///   the named replica is verified under the request's policy, the same
@@ -462,7 +464,8 @@ impl<V: Evidence> Inner<V> {
     /// failure is the result. An answer that names a
     /// label again under another project is another replica, which is
     /// tried under that project. A refusal of the gateway ends the
-    /// selection.
+    /// selection: with the failure of a replica that failed before, and
+    /// otherwise as the refusal.
     async fn selected(
         &self,
         select: &Select,
@@ -482,7 +485,14 @@ impl<V: Evidence> Inner<V> {
                 nonce,
                 exclude: exclude.clone(),
             })
-            .await?;
+            .await;
+            let selected = match selected {
+                Ok(selected) => selected,
+                // A refusal does not replace the failure of a replica that
+                // the gateway selected before.
+                Err(Unselected::Refused(_)) if failure.is_some() => break,
+                Err(unselected) => return Err(unselected),
+            };
             let reference = self
                 .config
                 .pins
