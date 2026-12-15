@@ -84,12 +84,12 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 ///
 /// On the paths ending in `/chat/completions`, `/completions` and
 /// `/responses`, the client removes `user_cache_secret` from a JSON body
-/// and sets `cache_salt` to a value derived from the secret and the API
-/// key, because no router sits between the client and the model to derive
-/// it: the secret never leaves the client. A JSON body that repeats its
-/// `model`, `user_cache_secret` or `cache_salt` member is refused with a
-/// configuration error, since a server could read another of the repeats
-/// than the client did.
+/// and sets `cache_salt` to a value derived from the secret and the
+/// identity that the cache prefix is keyed on, because no router sits
+/// between the client and the model to derive it: the secret never leaves
+/// the client. A JSON body that repeats its `model`, `user_cache_secret`
+/// or `cache_salt` member is refused with a configuration error, since a
+/// server could read another of the repeats than the client did.
 ///
 /// The client is a cheap-to-clone handle, `Send` and `Sync`, with nothing
 /// to close.
