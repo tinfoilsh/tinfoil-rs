@@ -1178,7 +1178,13 @@ async fn a_key_rejection_is_healed_below_the_openai_client_with_one_more_send() 
         assert_eq!(started.elapsed(), Duration::ZERO);
         let sent = f.sent();
         assert_eq!(sent[0].body, sent[1].body);
-        assert!(sent[1].body.as_deref().unwrap().contains("scope"));
+        assert!(
+            sent[1]
+                .body
+                .as_deref()
+                .unwrap()
+                .contains(&sent_secret("scope"))
+        );
     })
     .await
 }
