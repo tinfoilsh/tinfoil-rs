@@ -64,7 +64,7 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// sent again, so such an answer is returned as the response. With a
 /// [`catalog`](GatewayHttpClientBuilder::catalog), the client takes a
 /// replica that it does not remember from the hosts that the catalog
-/// lists instead, in their order.
+/// lists instead, and spreads such requests over them.
 ///
 /// When the gateway refuses to select a replica, with a `4xx` or a `5xx`
 /// such as `404` for a model that it does not serve or `503` for one
@@ -409,9 +409,10 @@ impl GatewayHttpClientBuilder {
     ///
     /// `source` is called once for each request and each verification, so
     /// that the application can replace its snapshot; it must not block.
-    /// The replicas of a model are the hosts of its entry, tried in the
-    /// entry's order, and their attestation documents are fetched through
-    /// the gateway. Nothing of the catalog is trusted: a model is served only
+    /// The replicas of a model are the hosts of its entry: a request
+    /// whose replica the client does not remember goes to any of them
+    /// that verifies. Their attestation documents are fetched through the
+    /// gateway. Nothing of the catalog is trusted: a model is served only
     /// from an entry that names a `tinfoil-inference` project, and its
     /// replicas are verified like any other. [`fetch_catalog`] reads a
     /// gateway's catalog.

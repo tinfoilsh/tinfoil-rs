@@ -65,8 +65,8 @@ pub(crate) type CatalogSource = Arc<dyn Fn() -> Arc<Catalog> + Send + Sync + 'st
 /// Where the replica of a request that the client remembers none for
 /// comes from.
 pub(crate) enum Source {
-    /// The caller's catalog: the first host of the model's entry that
-    /// verifies, and the gateway is never asked to select.
+    /// The caller's catalog: a host of the model's entry that verifies,
+    /// and the gateway is never asked to select.
     Catalog(CatalogSource),
     /// The gateway, which selects it.
     Gateway(Select),
@@ -108,8 +108,8 @@ pub(crate) struct Config<V: Evidence> {
 ///   ([`Pins::resolve`]) before it seals anything to the replica or
 ///   remembers it. A replica that fails is excluded from the next
 ///   selection, for [`MAX_SELECTIONS`] answers at most. With a catalog,
-///   the hosts of the model's entry are tried in the entry's order
-///   instead.
+///   the hosts of the model's entry are tried instead: the remembered
+///   one, then the others in a random order.
 /// - **Refusals.** A `4xx` or a `5xx` with which the gateway answers the
 ///   selection for a request is its answer to that request
 ///   ([`Unselected::Refused`]): it is returned as the request's response,
@@ -158,10 +158,10 @@ struct Inner<V: Evidence> {
 }
 
 /// What the client remembers a replica under: a request's model, and its
-/// cache hints without the size of its body, which grows with a
-/// conversation. A request without hints, and a verification that no
-/// request started, have the model alone. The credential is no part of
-/// it.
+/// cache hints cut before their last member, the size of the body, which
+/// grows with a conversation. A request without hints, and a verification
+/// that no request started, have the model alone. The credential is no
+/// part of it.
 type MemoryKey = (String, String);
 
 /// What a request, or a verification that no request started, needs a
@@ -177,7 +177,7 @@ struct Wanted {
 impl Wanted {
     fn key(&self) -> MemoryKey {
         let hints = text(self.hints.as_ref());
-        let tokens = match hints.split_once(SIZE_MEMBER) {
+        let tokens = match hints.rsplit_once(SIZE_MEMBER) {
             Some((tokens, _)) => tokens.to_owned(),
             None => hints,
         };
@@ -424,10 +424,11 @@ impl<V: Evidence> Inner<V> {
 
     /// A verified replica for the request of `wanted`, whose memory key is
     /// `key`: the replica that the client remembers for the key, while it
-    /// verifies, and otherwise the replica that the gateway selects, or
-    /// from a catalog the first that verifies of the hosts of the model's
-    /// entry, in the entry's order. The client remembers it for the key
-    /// from then on.
+    /// verifies, and otherwise the replica that the gateway selects. From
+    /// a catalog it is the first that verifies of the hosts of the model's
+    /// entry: the one that the client remembers for the key, then the
+    /// others in a random order, so that requests spread over them. The
+    /// client remembers the replica for the key from then on.
     async fn candidate(
         &self,
         wanted: &Wanted,
@@ -436,17 +437,17 @@ impl<V: Evidence> Inner<V> {
         let remembered = locked(&self.memory).get(key);
         let select = match &self.config.source {
             Source::Catalog(source) => {
-                let listed = self.listed(source, &wanted.model)?;
-                // A remembered replica comes first, under the project that
-                // the entry resolves to now.
-                let reference = listed.first().map(|listed| &listed.reference);
-                let first = remembered.filter(|first| Some(&first.reference) == reference);
-                let others = listed
-                    .iter()
-                    .filter(|listed| Some(*listed) != first.as_ref());
+                let mut listed = self.listed(source, &wanted.model)?;
+                // Without random bytes the order is the entry's, which is
+                // an order all the same.
+                listed.sort_by_cached_key(|_| getrandom::u64().unwrap_or_default());
+                let first = remembered.and_then(|first| listed.iter().position(|l| *l == first));
+                if let Some(first) = first {
+                    listed.swap(0, first);
+                }
                 let mut failure = None;
-                for replica in first.iter().chain(others) {
-                    let replica = self.replica(replica.clone());
+                for replica in listed {
+                    let replica = self.replica(replica);
                     match replica.ensure_verified().await {
                         Ok(_) => {
                             self.remember(key, replica.key());

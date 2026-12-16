@@ -485,6 +485,12 @@ async fn the_gateway_selects_the_replica_of_a_request_that_the_client_remembers_
     );
     assert_eq!(fresh.request("Bearer one", "").await.unwrap(), "first");
     assert_eq!(fresh.world(|world| world.selections.len()), 1);
+
+    // The hints are cut before their last member, and nowhere else.
+    let cut = Fake::selecting(&["first", "second"], &[]);
+    assert_eq!(cut.request("", "a; n=1; b; n=10").await.unwrap(), "first");
+    assert_eq!(cut.request("", "a; n=1; b; n=99").await.unwrap(), "first");
+    assert_eq!(cut.request("", "a; n=2; b; n=10").await.unwrap(), "second");
 }
 
 #[tokio::test(start_paused = true)]
@@ -993,36 +999,53 @@ async fn a_model_is_verified_against_the_project_that_its_pin_or_the_gateway_nam
 }
 
 #[tokio::test(start_paused = true)]
-async fn with_a_catalog_a_request_goes_to_the_first_host_of_the_entry_that_verifies() {
-    let hosts = ["c.example", "a.example", "b.example"];
+async fn with_a_catalog_a_request_goes_to_a_host_of_the_entry_and_its_key_stays_there() {
+    let hosts = ["a.example", "b.example", "c.example", "d.example"];
     let fake = Fake::listing(&hosts, &[]);
-    for hints in ["h1; n=1", "h2; n=1", ""] {
-        for authorization in ["Bearer one", "Bearer two", ""] {
-            assert_eq!(
-                fake.request(authorization, hints).await.unwrap(),
-                "c.example"
-            );
-        }
+    let first = fake.request("Bearer one", "h1; n=1").await.unwrap();
+    assert!(hosts.contains(&first));
+    for (authorization, hints) in [
+        ("Bearer one", "h1; n=2"),
+        ("Bearer two", "h1; n=3"),
+        ("", "h1"),
+    ] {
+        assert_eq!(fake.request(authorization, hints).await.unwrap(), first);
+    }
+
+    // The requests that the client remembers no replica for spread over
+    // the hosts, and each key stays where it went.
+    let mut reached = std::collections::HashMap::new();
+    for i in 0..64 {
+        let hints = format!("spread-{i}; n=1");
+        reached.insert(hints.clone(), fake.request("", &hints).await.unwrap());
+    }
+    let distinct: std::collections::HashSet<_> = reached.values().collect();
+    assert!(distinct.len() > 1, "{distinct:?}");
+    for (hints, host) in &reached {
+        assert_eq!(fake.request("", hints).await.unwrap(), *host, "{hints}");
     }
     assert!(
         fake.world(|world| world.selections.is_empty() && world.given.is_empty()),
         "the gateway is never asked to select"
     );
-    assert_eq!(
-        fake.world(|world| world.fetched.clone()),
-        ["c.example"],
-        "the replica is verified once"
-    );
+    let mut fetched = fake.world(|world| world.fetched.clone());
+    fetched.sort_unstable();
+    let mut once = fetched.clone();
+    once.dedup();
+    assert_eq!(fetched, once, "each replica is verified once");
 
     // A redirect replaces the replica of its key, and of no other.
-    fake.reply(|sent| {
-        let moved = sent.header("x-tinfoil-cache-hints") == Some("h1; n=2");
-        (moved && sent.replica == "c.example").then(|| redirect("b.example"))
+    let target = *hosts.iter().find(|host| **host != first).unwrap();
+    fake.reply(move |sent| {
+        let moved = sent.header("x-tinfoil-cache-hints") == Some("h1; n=4");
+        (moved && sent.replica != target).then(|| redirect(target))
     });
-    assert_eq!(fake.request("", "h1; n=2").await.unwrap(), "b.example");
+    assert_eq!(fake.request("", "h1; n=4").await.unwrap(), target);
     *fake.reply.lock().unwrap() = None;
-    assert_eq!(fake.request("", "h1; n=3").await.unwrap(), "b.example");
-    assert_eq!(fake.request("", "h2; n=3").await.unwrap(), "c.example");
+    assert_eq!(fake.request("", "h1; n=5").await.unwrap(), target);
+    for (hints, host) in &reached {
+        assert_eq!(fake.request("", hints).await.unwrap(), *host, "{hints}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1030,34 +1053,31 @@ async fn with_a_catalog_a_request_falls_over_to_a_host_that_verifies() {
     let hosts = ["a.example", "b.example", "c.example"];
     let fake = Fake::listing(&hosts, &[]);
     fake.breaks("a.example", Error::attestation("the document is rejected"));
-    fake.breaks("b.example", Error::network("no route"));
+    fake.breaks("b.example", Error::attestation("the document is rejected"));
     assert_eq!(
         fake.request("Bearer one", "hints").await.unwrap(),
         "c.example"
     );
-    assert_eq!(
-        fake.world(|world| world.fetched.clone()),
-        [
-            "a.example",
-            "a.example",
-            "b.example",
-            "b.example",
-            "c.example"
-        ],
-        "the hosts are verified in the entry's order, each with its retry, until one passes"
+    let fetched = fake.world(|world| world.fetched.clone());
+    assert_eq!(fetched.last(), Some(&"c.example"));
+    assert!(
+        fetched.iter().filter(|host| **host == "c.example").count() == 1,
+        "the hosts are verified, each with its retry, until one passes: {fetched:?}"
     );
     assert_eq!(fake.sealed_to(), ["c.example"]);
 
     // The replica that the client remembers is tried first, then the
-    // others in the entry's order, and the last failure is the result.
-    fake.breaks("c.example", Error::attestation("the document is rejected"));
+    // others, and the last failure is the result.
+    fake.breaks("c.example", Error::network("no route"));
     fake.world.lock().unwrap().fetched.clear();
     tokio::time::advance(2 * HOUR).await;
     let error = fake.request("Bearer one", "hints").await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Network, "the last failure");
+    assert_eq!(error.kind(), ErrorKind::Attestation, "the last failure");
     let fetched = fake.world(|world| world.fetched.clone());
     assert_eq!(fetched.first(), Some(&"c.example"));
-    assert_eq!(fetched.last(), Some(&"b.example"));
+    for host in hosts {
+        assert!(fetched.contains(&host), "{host}: {fetched:?}");
+    }
     assert_eq!(fake.sealed_to(), ["c.example"]);
 }
 
@@ -1381,7 +1401,6 @@ async fn reverifying_a_model_verifies_its_replica_again() {
         entries[0].last_attempt.as_ref().unwrap_err().kind(),
         ErrorKind::Network
     );
-    assert_eq!(fake.request("", MODEL).await.unwrap(), order[0]);
 
     // A failure that discards it moves on to the next replica.
     fake.breaks(order[0], Error::attestation("the document is rejected"));
