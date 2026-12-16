@@ -1,74 +1,34 @@
 //! Shapes a request for a gateway: the routing headers that the gateway
-//! reads in place of the sealed body, and the cache salt that the client
-//! derives because no router sits between it and the engine.
+//! reads in place of the sealed body, and the cache members of the body.
 
-use std::borrow::Cow;
-
-use aws_lc_rs::{hkdf, hmac};
-use base64::Engine;
-use base64::engine::DecodePaddingMode;
-use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Request};
 use serde_json::value::RawValue;
 
 use crate::error::{Error, ErrorKind};
-use crate::internal::fetch::lower_hex;
-use crate::internal::gateway::prefix::{Endpoint, prefix_input};
-use crate::internal::transport::cachesecret::{FIELD, Members, Unread};
+use crate::internal::gateway::hints::{Endpoint, cache_hints};
+use crate::internal::transport::cachesecret::{
+    FIELD, Members, SALT_FIELD, Unread, root_secret, scoped,
+};
 use crate::options::Secret;
 
 /// The request header that names the model of a sealed body.
 pub(crate) const MODEL_HEADER: HeaderName = HeaderName::from_static("x-tinfoil-model");
 
-/// The request header that carries the cache prefix.
-pub(crate) const CACHE_PREFIX_HEADER: HeaderName =
-    HeaderName::from_static("x-tinfoil-cache-prefix");
+/// The request header that carries the cache hints.
+pub(crate) const CACHE_HINTS_HEADER: HeaderName = HeaderName::from_static("x-tinfoil-cache-hints");
 
 /// The largest multipart upload that is read into memory to find its
 /// model.
 pub(crate) const MAX_MULTIPART_BODY_BYTES: usize = 64 << 20;
 
-/// The request-body member that carries the derived cache salt.
-const CACHE_SALT_FIELD: &str = "cache_salt";
-
 /// The request-body member that names the model.
 const MODEL_FIELD: &str = "model";
 
-/// What the cache salt and the key of the cache prefix are derived under,
-/// from the secret and the caller's identity.
-const CACHE_SALT_INFO: &[u8] = b"tinfoil/client-cache-salt/v2";
-const CACHE_ROUTE_INFO: &[u8] = b"tinfoil/client-cache-route/v3";
-
-/// The size of a derived salt or key.
-const DERIVED_BYTES: usize = 32;
-
 const JSON_MEDIA_TYPE: &str = "application/json";
 const MULTIPART_MEDIA_TYPE: &str = "multipart/form-data";
-const BEARER_SCHEME: &[u8] = b"bearer";
-
-/// An access token is a JWT whose parts [`TOKEN_PART_SEPARATOR`] separates
-/// and whose header names the type [`ACCESS_TOKEN_TYPE`], with or without
-/// [`MEDIA_TYPE_PREFIX`].
-const TOKEN_PART_SEPARATOR: u8 = b'.';
-const ACCESS_TOKEN_TYPE: &str = "at+jwt";
-const MEDIA_TYPE_PREFIX: &str = "application/";
-
-/// The members of a token's header and payload that name its type and its
-/// subject.
-const TOKEN_TYPE_MEMBER: &str = "typ";
-const TOKEN_SUBJECT_MEMBER: &str = "sub";
-
-/// Decodes a part of a token: base64url without padding, whose last
-/// character may hold bits that belong to no byte.
-const TOKEN_PART: GeneralPurpose = GeneralPurpose::new(
-    &base64::alphabet::URL_SAFE,
-    GeneralPurposeConfig::new()
-        .with_decode_padding_mode(DecodePaddingMode::RequireNone)
-        .with_decode_allow_trailing_bits(true),
-);
 
 /// Shapes `request` for the gateway, with `secret` as the client's cache
 /// secret. Only a `POST` with a body is shaped, by its media type:
@@ -77,11 +37,11 @@ const TOKEN_PART: GeneralPurpose = GeneralPurpose::new(
 ///   a stream that produces no data stays a stream.
 ///   A body that is one JSON object names its model in
 ///   [`MODEL_HEADER`], unless the caller set the header. On the endpoints
-///   that carry a prompt, the object gets the derived `cache_salt` in
-///   place of its `user_cache_secret`, and the request gets its cache
-///   prefix when it is keyed ([`prefix_input`]). A caller's
-///   [`CACHE_PREFIX_HEADER`] is replaced or removed there, and kept
-///   everywhere else. Any other body is sent as it is, without headers.
+///   that carry a prompt, the object gets its cache members ([`scoped`])
+///   and the request its cache hints ([`cache_hints`]), under the body's
+///   root secret ([`root_secret`]). A caller's [`CACHE_HINTS_HEADER`] is
+///   replaced there, and kept everywhere else. Any other body is sent as
+///   it is, without headers.
 /// - **Multipart.** An upload without a caller's [`MODEL_HEADER`] is read
 ///   into memory, up to [`MAX_MULTIPART_BODY_BYTES`], and names its one
 ///   `model` field in the header. With the header it is sent as it is.
@@ -120,22 +80,12 @@ pub(crate) async fn shape(mut request: Request, secret: Option<&Secret>) -> Resu
     };
     let endpoint = Endpoint::of(request.url().path());
     let shaped = shape_json(body, request.headers(), endpoint, secret)?;
-    let Shaped {
-        model,
-        prefix,
-        body,
-    } = shaped;
+    let Shaped { model, hints, body } = shaped;
     if let Some(model) = model {
         request.headers_mut().insert(MODEL_HEADER, model);
     }
-    match prefix {
-        Prefix::Kept => {}
-        Prefix::Removed => {
-            request.headers_mut().remove(CACHE_PREFIX_HEADER);
-        }
-        Prefix::Derived(prefix) => {
-            request.headers_mut().insert(CACHE_PREFIX_HEADER, prefix);
-        }
+    if let Some(hints) = hints {
+        request.headers_mut().insert(CACHE_HINTS_HEADER, hints);
     }
     match (body, read) {
         (Some(body), _) => *request.body_mut() = Some(reqwest::Body::from(body)),
@@ -245,23 +195,14 @@ fn model_value(model: &str) -> Result<HeaderValue, Error> {
         .map_err(|_| Error::configuration("the model of the request cannot be sent in a header"))
 }
 
-/// What becomes of a request's [`CACHE_PREFIX_HEADER`].
-#[derive(Debug, PartialEq)]
-enum Prefix {
-    /// The caller's header, or none, stays.
-    Kept,
-    /// The caller's header is removed: the request is not keyed.
-    Removed,
-    /// The header is the derived prefix.
-    Derived(HeaderValue),
-}
-
 /// What a JSON body does to its request.
 #[derive(Debug, PartialEq)]
 struct Shaped {
     /// The value of [`MODEL_HEADER`], when the body sets it.
     model: Option<HeaderValue>,
-    prefix: Prefix,
+    /// The value of [`CACHE_HINTS_HEADER`], for a body that gets its cache
+    /// members.
+    hints: Option<HeaderValue>,
     /// The body to send in place of the caller's.
     body: Option<Vec<u8>>,
 }
@@ -275,7 +216,7 @@ fn shape_json(
 ) -> Result<Shaped, Error> {
     let unshaped = Shaped {
         model: None,
-        prefix: Prefix::Kept,
+        hints: None,
         body: None,
     };
     let Some(Members(members)) = std::str::from_utf8(body)
@@ -302,32 +243,16 @@ fn shape_json(
     let Some(endpoint) = endpoint else {
         return Ok(Shaped { model, ..unshaped });
     };
-    let secret = match string(FIELD).filter(|secret| !secret.is_empty()) {
-        Some(secret) => secret,
-        None => match secret {
-            Some(secret) if !secret.expose().is_empty() => secret.expose().to_owned(),
-            _ => return Ok(Shaped { model, ..unshaped }),
-        },
+    let Some(root) = root_secret(&members, secret) else {
+        return Ok(Shaped { model, ..unshaped });
     };
-    let identity = cache_identity(bearer_credential(headers));
-    let salt = derive(secret.as_bytes(), &identity, CACHE_SALT_INFO)?;
-    let prefix =
-        match prefix_input(endpoint, member) {
-            Some(input) => {
-                let key = derive(secret.as_bytes(), &identity, CACHE_ROUTE_INFO)?;
-                let key = hmac::Key::new(hmac::HMAC_SHA256, &key);
-                let prefix = lower_hex(hmac::sign(&key, &input).as_ref());
-                Prefix::Derived(HeaderValue::from_str(&prefix).map_err(|_| {
-                    Error::configuration("the cache prefix cannot be sent in a header")
-                })?)
-            }
-            None => Prefix::Removed,
-        };
-    let body = with_cache_salt(&members, &URL_SAFE_NO_PAD.encode(salt))?;
+    let hints = cache_hints(endpoint, member, root.as_bytes(), body.len())?;
+    let hints = HeaderValue::from_str(&hints)
+        .map_err(|_| Error::configuration("the cache hints cannot be sent in a header"))?;
     Ok(Shaped {
         model,
-        prefix,
-        body: Some(body),
+        hints: Some(hints),
+        body: Some(scoped(&members, &root)?),
     })
 }
 
@@ -336,7 +261,7 @@ fn shape_json(
 /// model that the client verified, or the cache scope that it derived,
 /// would not be the one that the server uses.
 fn refuse_repeated_members(members: &[(String, &RawValue)]) -> Result<(), Error> {
-    let repeated: Vec<String> = [MODEL_FIELD, FIELD, CACHE_SALT_FIELD]
+    let repeated: Vec<String> = [MODEL_FIELD, FIELD, SALT_FIELD]
         .into_iter()
         .filter(|name| members.iter().filter(|(member, _)| member == name).count() > 1)
         .map(|name| format!("{name:?}"))
@@ -352,101 +277,6 @@ fn refuse_repeated_members(members: &[(String, &RawValue)]) -> Result<(), Error>
             repeated.join(", ")
         ))),
     }
-}
-
-/// The credential of the first `Authorization` header when its scheme is
-/// `Bearer`, in any case, without the whitespace around it; empty for any
-/// other header and without one.
-fn bearer_credential(headers: &HeaderMap) -> &[u8] {
-    let Some(authorization) = headers.get(AUTHORIZATION) else {
-        return &[];
-    };
-    let authorization = authorization.as_bytes().trim_ascii();
-    let mut parts = authorization.splitn(2, |byte| *byte == b' ');
-    match (parts.next(), parts.next()) {
-        (Some(scheme), Some(credential)) if scheme.eq_ignore_ascii_case(BEARER_SCHEME) => {
-            credential.trim_ascii()
-        }
-        _ => &[],
-    }
-}
-
-/// Whom the cache salt and the cache prefix of a request with `credential`
-/// are derived for: the subject of an access token, so that a caller keeps
-/// both when its token is renewed, and the credential itself otherwise.
-/// Nothing in the token is verified, and the subject authorizes nothing:
-/// the replica verifies the token before it serves the request.
-fn cache_identity(credential: &[u8]) -> Cow<'_, [u8]> {
-    match access_token_subject(credential) {
-        Some(subject) => Cow::Owned(subject.into_bytes()),
-        None => Cow::Borrowed(credential),
-    }
-}
-
-/// The subject of `credential` when it is an access token: three parts, of
-/// which the last encodes at least one byte, the first a JSON object whose
-/// type is that of an access token, and the second a JSON object whose
-/// subject is a string that is not empty.
-fn access_token_subject(credential: &[u8]) -> Option<String> {
-    let parts: Vec<&[u8]> = credential
-        .split(|byte| *byte == TOKEN_PART_SEPARATOR)
-        .collect();
-    let [header, payload, signature] = parts.as_slice() else {
-        return None;
-    };
-    if TOKEN_PART.decode(signature).ok()?.is_empty() {
-        return None;
-    }
-    let token_type = token_member(header, TOKEN_TYPE_MEMBER)?.to_ascii_lowercase();
-    let token_type = token_type
-        .strip_prefix(MEDIA_TYPE_PREFIX)
-        .unwrap_or(&token_type);
-    if token_type != ACCESS_TOKEN_TYPE {
-        return None;
-    }
-    token_member(payload, TOKEN_SUBJECT_MEMBER).filter(|subject| !subject.is_empty())
-}
-
-/// The string member `name` of the JSON object that `part` encodes.
-fn token_member(part: &[u8], name: &str) -> Option<String> {
-    let decoded = TOKEN_PART.decode(part).ok()?;
-    let Members(members) = serde_json::from_slice(&decoded).ok()?;
-    let (_, value) = members.iter().rev().find(|(member, _)| member == name)?;
-    serde_json::from_str(value.get()).ok()
-}
-
-/// `HKDF-SHA256` of `secret` with `identity` as the salt, for `info`.
-fn derive(secret: &[u8], identity: &[u8], info: &[u8]) -> Result<[u8; DERIVED_BYTES], Error> {
-    let mut derived = [0u8; DERIVED_BYTES];
-    hkdf::Salt::new(hkdf::HKDF_SHA256, identity)
-        .extract(secret)
-        .expand(&[info], hkdf::HKDF_SHA256)
-        .and_then(|output| output.fill(&mut derived))
-        .map_err(|_| Error::configuration("the cache secret cannot be used to derive a key"))?;
-    Ok(derived)
-}
-
-/// The object of `members` with `cache_salt` set to `salt` and without
-/// `user_cache_secret`: the engine needs only the salt, so the secret
-/// never leaves the client. Every other member keeps its place and its
-/// value as the caller wrote it.
-fn with_cache_salt(members: &[(String, &RawValue)], salt: &str) -> Result<Vec<u8>, Error> {
-    let unwritable = |_| Error::configuration("the request body cannot be written");
-    let mut out = String::from("{");
-    for (name, value) in members {
-        if name == FIELD || name == CACHE_SALT_FIELD {
-            continue;
-        }
-        out.push_str(&serde_json::to_string(name).map_err(unwritable)?);
-        out.push(':');
-        out.push_str(value.get());
-        out.push(',');
-    }
-    out.push_str(&serde_json::to_string(CACHE_SALT_FIELD).map_err(unwritable)?);
-    out.push(':');
-    out.push_str(&serde_json::to_string(salt).map_err(unwritable)?);
-    out.push('}');
-    Ok(out.into_bytes())
 }
 
 #[cfg(test)]

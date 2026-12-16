@@ -10,7 +10,7 @@
 //! | module | what it does |
 //! |---|---|
 //! | [`shape`] | the routing headers and the cache salt of a request |
-//! | [`prefix`] | the input of a request's cache prefix |
+//! | [`hints`] | the cache hints of a request |
 //! | [`catalog`] | a model's entry, the model pins and what they resolve to |
 //! | [`routes`] | the replicas of each caller, their order, and the gateway's selection |
 //! | [`replica`] | one replica: its verification and its chain |
@@ -36,8 +36,8 @@ use crate::request::{Execute, ResponseFuture};
 use crate::verifier::{NONCE_SIZE, VerificationReport};
 
 pub(crate) mod catalog;
+mod hints;
 mod kept;
-mod prefix;
 pub(crate) mod replica;
 pub(crate) mod routes;
 mod shape;
@@ -46,7 +46,7 @@ use catalog::{Catalog, Pins, ReplicaKey};
 use kept::{Kept, MAX_REPLICAS};
 use replica::{EnclaveFor, Replica};
 use routes::{Caller, MAX_SELECTIONS, Routes, SEAL_HEADER, Select, Selection, Unselected, rank};
-use shape::{CACHE_PREFIX_HEADER, MODEL_HEADER, shape};
+use shape::{CACHE_HINTS_HEADER, MODEL_HEADER, shape};
 
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -533,7 +533,7 @@ impl<V: Evidence> Inner<V> {
         }
         let request = shape(request, self.config.secret.as_ref()).await?;
         let headers = request.headers();
-        let prefix = headers.get(CACHE_PREFIX_HEADER).cloned();
+        let prefix = headers.get(CACHE_HINTS_HEADER).cloned();
         // The model selects the policy, so it is read exactly or not at
         // all.
         let model = match headers.get(MODEL_HEADER) {

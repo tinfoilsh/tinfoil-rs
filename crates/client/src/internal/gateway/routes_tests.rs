@@ -277,7 +277,7 @@ async fn a_selection_asks_the_gateway_and_reads_its_answer() {
     for line in [
         "x-tinfoil-model: m\r\n".to_owned(),
         "authorization: bearer key\r\n".to_owned(),
-        "x-tinfoil-cache-prefix: prefix\r\n".to_owned(),
+        "x-tinfoil-cache-hints: prefix\r\n".to_owned(),
         format!("{}: {}\r\n", sdkinfo::SDK_NAME_HEADER, sdkinfo::NAME).to_ascii_lowercase(),
         format!("{}: {}\r\n", sdkinfo::SDK_VERSION_HEADER, sdkinfo::VERSION).to_ascii_lowercase(),
     ] {
@@ -303,7 +303,7 @@ async fn a_selection_asks_the_gateway_and_reads_its_answer() {
         "{head}"
     );
     assert!(!head.contains("authorization"), "{head}");
-    assert!(!head.contains("x-tinfoil-cache-prefix"), "{head}");
+    assert!(!head.contains("x-tinfoil-cache-hints"), "{head}");
 }
 
 #[tokio::test]

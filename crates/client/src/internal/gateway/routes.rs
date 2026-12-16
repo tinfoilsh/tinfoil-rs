@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::error::Error;
 use crate::internal::gateway::catalog::{CatalogEntry, ReplicaKey};
 use crate::internal::gateway::locked;
-use crate::internal::gateway::shape::{CACHE_PREFIX_HEADER, MODEL_HEADER};
+use crate::internal::gateway::shape::{CACHE_HINTS_HEADER, MODEL_HEADER};
 use crate::internal::router::selection_url;
 use crate::internal::transport::base_url::authority_url;
 use crate::internal::{BoxFuture, fetch};
@@ -274,7 +274,7 @@ async fn select(gateway_url: &Url, selection: Selection) -> Result<Selected, Uns
         request.insert(AUTHORIZATION, authorization);
     }
     if let Some(prefix) = selection.prefix {
-        request.insert(CACHE_PREFIX_HEADER, prefix);
+        request.insert(CACHE_HINTS_HEADER, prefix);
     }
     let client = fetch::credentialed_client_for(&url)?;
     let answer = fetch::get_bounded_sending(

@@ -1,16 +1,27 @@
 use reqwest::Url;
+use reqwest::header::AUTHORIZATION;
 
 use super::*;
 
-/// The vector of the client specification: its secret, its credential, its
-/// body, and the salt and the prefix that they give.
+/// The vectors of the client specification: the client's secret, a
+/// request body, and what is sent for them.
 const SPEC_SECRET: &str = "test-secret";
-const SPEC_CALLER: &str = "Bearer test-api-key";
-const SPEC_BODY: &str = r#"{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"#;
-const SPEC_SALT: &str = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8";
-const SPEC_PREFIX: &str = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0";
+const SPEC_BODY: &str = r#"{"model":"test-model","prompt_cache_key":"spec","tools":[{"strict":true,"name":"f","n":1.5}],"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"}]}"#;
+const SENT_SECRET: &str = "KqdnLRGE_WzkenhJak71wArWVJYxTL01IFGkqxcX3Q4";
+const SENT_SALT: &str = "F2pNViQ1aUPagy4IE_5pVQqz2FJKADsdYuTEsV0tFes";
+const SPEC_HINTS: &str = "v=1; p=2887dac03c29918ecc3f73d87cbdcb32; k=51bdb59471bd66de059ebb31078d37a3; t=6d8e0eab54c5877e6fddf427d0ad6bc0; s=f182391294f72c108830a4841b5eecc1; u=547ca5cd239b55d21b629ae556826be4; c=36a2a06026fdd9f98935dbc585c5c944; n=174";
+
+/// The members of the hints of the vectors: of the partition, of the
+/// `prompt_cache_key` `spec`, of the system message `sys`, and of the user
+/// message `hello`.
+const P: &str = "p=2887dac03c29918ecc3f73d87cbdcb32";
+const K: &str = "k=51bdb59471bd66de059ebb31078d37a3";
+const S: &str = "s=f182391294f72c108830a4841b5eecc1";
+const U: &str = "u=547ca5cd239b55d21b629ae556826be4; c=36a2a06026fdd9f98935dbc585c5c944";
 
 const CHAT: &str = "https://gateway.example/v1/chat/completions";
+const COMPLETIONS: &str = "https://gateway.example/v1/completions";
+const RESPONSES: &str = "https://gateway.example/v1/responses";
 const EMBEDDINGS: &str = "https://gateway.example/v1/embeddings";
 
 fn secret(value: &str) -> Option<Secret> {
@@ -52,350 +63,397 @@ fn sent(request: &Request) -> &str {
     std::str::from_utf8(bytes.expect("a body in memory")).unwrap()
 }
 
-fn member(request: &Request, name: &str) -> Option<serde_json::Value> {
-    let value: serde_json::Value = serde_json::from_str(sent(request)).unwrap();
-    value.get(name).cloned()
+/// The two cache members as they are written for `secret` and `salt`.
+fn members(secret: &str, salt: &str) -> String {
+    format!(r#""user_cache_secret":"{secret}","cache_salt":"{salt}""#)
 }
 
-/// The cache salt and the cache prefix of a chat request with `body`.
-async fn scope(client_secret: &str, authorization: &str, body: &str) -> (String, Option<String>) {
-    let shaped = shape(
-        json(CHAT, authorization, body),
-        secret(client_secret).as_ref(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        member(&shaped, FIELD),
-        None,
-        "the secret never leaves the client"
-    );
-    let salt = member(&shaped, CACHE_SALT_FIELD).expect("a salt");
-    (
-        salt.as_str().unwrap().to_owned(),
-        header(&shaped, &CACHE_PREFIX_HEADER).map(str::to_owned),
-    )
+/// The members of a JSON object other than the cache members.
+fn others(body: &str) -> serde_json::Value {
+    let mut value: serde_json::Value = serde_json::from_str(body).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove(FIELD);
+    object.remove(SALT_FIELD);
+    value
+}
+
+/// What a gateway client sends for a request with `body` to `url`: the
+/// cache hints, and the body.
+async fn shaped(url: &str, authorization: &str, body: &str) -> (Option<String>, String) {
+    let request = json(url, authorization, body);
+    let shaped = shape(request, secret(SPEC_SECRET).as_ref()).await.unwrap();
+    let hints = header(&shaped, &CACHE_HINTS_HEADER).map(str::to_owned);
+    (hints, sent(&shaped).to_owned())
+}
+
+/// The shared fixtures of a gateway client whose secret is
+/// [`SPEC_SECRET`]: a request, and the hints that it gets, without their
+/// size. A fixture without hints is sent as it is.
+fn fixtures() -> Vec<(&'static str, &'static str, String, Option<String>)> {
+    let hello = r#"{"model":"test-model","messages":[{"role":"user","content":"hello"}]}"#;
+    let tool = |i: usize| {
+        format!(
+            r#"{{"type":"function","function":{{"name":"lookup_{i}","description":"{}","parameters":{{"type":"object","properties":{{}}}}}}}}"#,
+            format!("Look a word up in dictionary {i}. ").repeat(16)
+        )
+    };
+    let hints = |members: &[&str]| Some(format!("v=1; {}", members.join("; ")));
+    let fixture = |name, url, body: &str, hints| (name, url, body.to_owned(), hints);
+    vec![
+        fixture(
+            "all tokens",
+            CHAT,
+            SPEC_BODY,
+            hints(&[P, K, "t=6d8e0eab54c5877e6fddf427d0ad6bc0", S, U]),
+        ),
+        fixture(
+            "a later turn, another model and members in another order",
+            CHAT,
+            r#"{"temperature":0.2,"model":"another-model","prompt_cache_key":"spec","tools":[{"name":"f","n":1.5,"strict":true}],"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"and then?"}]}"#,
+            hints(&[P, K, "t=6d8e0eab54c5877e6fddf427d0ad6bc0", S, U]),
+        ),
+        fixture(
+            "no tools",
+            CHAT,
+            r#"{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"}]}"#,
+            hints(&[P, K, S, U]),
+        ),
+        fixture("the first message only", CHAT, hello, hints(&[P, U])),
+        fixture(
+            "a path prefix",
+            "https://gateway.example/proxy/chat/completions",
+            hello,
+            hints(&[P, U]),
+        ),
+        fixture(
+            "the partition only",
+            CHAT,
+            r#"{"model":"test-model","messages":[]}"#,
+            hints(&[P]),
+        ),
+        fixture(
+            "the prompt_cache_key only",
+            CHAT,
+            r#"{"model":"test-model","prompt_cache_key":"spec","messages":[]}"#,
+            hints(&[P, K]),
+        ),
+        fixture(
+            "a prompt_cache_key that is not a string",
+            CHAT,
+            r#"{"model":"test-model","prompt_cache_key":7,"messages":[{"role":"user","content":"hello"}]}"#,
+            hints(&[P, U]),
+        ),
+        fixture(
+            "the system message only",
+            CHAT,
+            r#"{"model":"test-model","messages":[{"role":"system","content":"sys"}]}"#,
+            hints(&[P, S]),
+        ),
+        fixture(
+            "the developer role",
+            CHAT,
+            r#"{"model":"test-model","messages":[{"role":"developer","content":"sys"},{"role":"user","content":"hello"}]}"#,
+            hints(&[P, S, U]),
+        ),
+        fixture(
+            "an empty system string",
+            CHAT,
+            r#"{"model":"test-model","messages":[{"role":"system","content":""},{"role":"user","content":"hello"}]}"#,
+            hints(&[P, "s=8668325156c9250d544536b60537cfb3", U]),
+        ),
+        fixture(
+            "fields that flatten to nothing",
+            CHAT,
+            r#"{"model":"test-model","prompt_cache_key":"","tools":[],"messages":[{"role":"system","content":null},{"role":"user","content":"hello"}]}"#,
+            hints(&[P, U]),
+        ),
+        fixture(
+            "the tools only",
+            CHAT,
+            r#"{"model":"test-model","tools":[{"type":"function","function":{"name":"lookup","description":"Look a word up.","parameters":{"type":"object","properties":{}}}}],"messages":[]}"#,
+            hints(&[P, "t=9dbdca2a980b22d40987b4c1ffdb2d68"]),
+        ),
+        fixture(
+            "numbers as they are written",
+            CHAT,
+            r#"{"model":"test-model","tools":[{"name":"f","ratio":1.50e0,"seed":12345678901234567890}],"messages":[{"role":"user","content":"hello"}]}"#,
+            hints(&[P, "t=f3e9c604443eeb9fe69f5ac32b0df0dd", U]),
+        ),
+        fixture(
+            "content parts",
+            CHAT,
+            r#"{"model":"test-model","messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"text","text":"world"}]}]}"#,
+            hints(&[
+                P,
+                "u=04d4348f2e5f386576e3949cadb5ddde; c=a50aa66363ed4b64163da53babd9827e",
+            ]),
+        ),
+        fixture(
+            "tools past their budget",
+            CHAT,
+            &format!(
+                r#"{{"model":"test-model","tools":[{},{},{}],"messages":[{{"role":"system","content":"sys"}},{{"role":"user","content":"hello"}}]}}"#,
+                tool(0),
+                tool(1),
+                tool(2)
+            ),
+            hints(&[P, "t=899b9a21877a6d5f7cc47d8fbf068226", S, U]),
+        ),
+        fixture(
+            "a system message past its budget",
+            CHAT,
+            &format!(
+                r#"{{"model":"test-model","messages":[{{"role":"system","content":"{}"}},{{"role":"user","content":"hello"}}]}}"#,
+                "rule ".repeat(600)
+            ),
+            hints(&[P, "s=33ff153203ddce91f30f3e4de6910541", U]),
+        ),
+        fixture(
+            "a first message past its budget",
+            CHAT,
+            &format!(
+                r#"{{"model":"test-model","messages":[{{"role":"user","content":"{}"}}]}}"#,
+                "word ".repeat(400)
+            ),
+            hints(&[
+                P,
+                "u=5e9ba26abd879cd7f132ab411c54cb89; c=b2ba624e9fd5a2fa25182d000a0c3017",
+            ]),
+        ),
+        fixture(
+            "a cut inside a character",
+            CHAT,
+            &format!(
+                r#"{{"model":"test-model","messages":[{{"role":"user","content":"{}{}z"}}]}}"#,
+                "a".repeat(1019),
+                '\u{e9}'
+            ),
+            hints(&[
+                P,
+                "u=1c2dbb47c96c6e50f35e5bfe6d8271df; c=9bf179f426972a780936ed6acb634e18",
+            ]),
+        ),
+        fixture(
+            "a budget that ends after a frame",
+            COMPLETIONS,
+            &format!(
+                r#"{{"model":"test-model","prompt":["{}","b"]}}"#,
+                "a".repeat(1016)
+            ),
+            hints(&[
+                P,
+                "u=c1584d2666d23298235f9e262f1399b3; c=c79ae848df2f9ea950ece52276a18bf5",
+            ]),
+        ),
+        fixture(
+            "a budget that cuts a second frame",
+            COMPLETIONS,
+            &format!(
+                r#"{{"model":"test-model","prompt":["{}","bc"]}}"#,
+                "a".repeat(1015)
+            ),
+            hints(&[
+                P,
+                "u=01fa846d8884961fdae4000b3b8b2815; c=4afa785becc22f61344180f395279c89",
+            ]),
+        ),
+        fixture(
+            "completions",
+            COMPLETIONS,
+            r#"{"model":"test-model","prompt":"hello"}"#,
+            hints(&[P, U]),
+        ),
+        fixture(
+            "responses with a string input",
+            RESPONSES,
+            r#"{"model":"test-model","input":"hello"}"#,
+            hints(&[P, U]),
+        ),
+        fixture(
+            "responses with instructions",
+            RESPONSES,
+            r#"{"model":"test-model","instructions":"sys","input":[{"role":"developer","content":"other"},{"role":"user","content":"hello"}]}"#,
+            hints(&[P, S, U]),
+        ),
+        fixture(
+            "responses with a developer item",
+            RESPONSES,
+            r#"{"model":"test-model","input":[{"role":"developer","content":"sys"},{"role":"user","content":"hello"}]}"#,
+            hints(&[P, S, U]),
+        ),
+        fixture(
+            "responses with a system item",
+            RESPONSES,
+            r#"{"model":"test-model","instructions":null,"input":[{"role":"user","content":"hello"},{"role":"system","content":"sys"},{"role":"developer","content":"other"}]}"#,
+            hints(&[P, S, U]),
+        ),
+        fixture(
+            "a cache salt in the body",
+            CHAT,
+            r#"{"model":"test-model","cache_salt":"caller-salt","messages":[{"role":"user","content":"hello"}]}"#,
+            hints(&[P, U]),
+        ),
+        fixture(
+            "an empty secret in the body",
+            CHAT,
+            r#"{"model":"test-model","user_cache_secret":"","messages":[{"role":"user","content":"hello"}]}"#,
+            hints(&[P, U]),
+        ),
+        fixture(
+            "a secret in the body that is not a string",
+            CHAT,
+            r#"{"model":"test-model","user_cache_secret":7,"messages":[{"role":"user","content":"hello"}]}"#,
+            hints(&[P, U]),
+        ),
+        fixture(
+            "an endpoint without a prompt",
+            EMBEDDINGS,
+            r#"{"model":"test-model","input":"hello","user_cache_secret":"caller-secret"}"#,
+            None,
+        ),
+        fixture("a body that is not an object", CHAT, r#"["hello"]"#, None),
+    ]
 }
 
 #[tokio::test]
-async fn the_specifications_vector_gives_its_salt_and_its_prefix() {
+async fn the_shared_fixtures_give_their_members_and_their_hints() {
+    for (name, url, body, hints) in fixtures() {
+        let (got, sent) = shaped(url, "Bearer test-api-key", &body).await;
+        let Some(hints) = hints else {
+            assert_eq!((got, sent.as_str()), (None, body.as_str()), "{name}");
+            continue;
+        };
+        assert_eq!(got, Some(format!("{hints}; n={}", body.len())), "{name}");
+        let written = members(SENT_SECRET, SENT_SALT);
+        assert!(sent.ends_with(&format!("{written}}}")), "{name}: {sent}");
+        assert_eq!(others(&sent), others(&body), "{name}");
+        assert!(!sent.contains(SPEC_SECRET), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn the_specifications_vector_is_sent_with_its_members_and_its_hints() {
     for url in [CHAT, "https://gateway.example/mount/v1/chat/completions"] {
         for content_type in ["application/json", "Application/JSON; charset=utf-8"] {
-            let mut request = post(url, content_type, SPEC_BODY);
-            request
-                .headers_mut()
-                .insert(AUTHORIZATION, HeaderValue::from_static(SPEC_CALLER));
+            let request = post(url, content_type, SPEC_BODY);
             let shaped = shape(request, secret(SPEC_SECRET).as_ref()).await.unwrap();
             assert_eq!(header(&shaped, &MODEL_HEADER), Some("test-model"));
-            assert_eq!(header(&shaped, &CACHE_PREFIX_HEADER), Some(SPEC_PREFIX));
+            assert_eq!(header(&shaped, &CACHE_HINTS_HEADER), Some(SPEC_HINTS));
+            let written = members(SENT_SECRET, SENT_SALT);
             assert_eq!(
                 sent(&shaped),
-                format!(
-                    r#"{{"model":"test-model","prompt_cache_key":"spec","messages":[{{"role":"user","content":"hello"}}],"cache_salt":"{SPEC_SALT}"}}"#
-                )
+                format!("{},{written}}}", &SPEC_BODY[..SPEC_BODY.len() - 1])
             );
             for value in shaped.headers().values() {
-                assert!(!value.to_str().unwrap().contains(SPEC_SECRET));
+                let value = value.to_str().unwrap();
+                assert!(!value.contains(SPEC_SECRET) && !value.contains(SENT_SECRET));
+                assert!(!value.contains(SENT_SALT));
             }
         }
     }
 }
 
 #[tokio::test]
-async fn a_secret_in_the_body_wins_over_the_clients_and_is_removed() {
-    let (got_salt, got_prefix) = scope(
-        "client-secret",
-        SPEC_CALLER,
-        r#"{"model":"m","prompt_cache_key":"k","user_cache_secret":"end-user"}"#,
-    )
-    .await;
-    let (want_salt, want_prefix) = scope(
-        "end-user",
-        SPEC_CALLER,
-        r#"{"model":"m","prompt_cache_key":"k"}"#,
-    )
-    .await;
-    assert_eq!(got_salt, want_salt);
-    assert_eq!(got_prefix, want_prefix);
-    assert!(got_prefix.is_some());
-    let (client_salt, client_prefix) = scope(
-        "client-secret",
-        SPEC_CALLER,
-        r#"{"model":"m","prompt_cache_key":"k"}"#,
-    )
-    .await;
-    assert_ne!(client_salt, got_salt);
-    assert_ne!(client_prefix, got_prefix);
-
-    // An empty string, and a value that is no string, select the client's
-    // secret, and the member is removed all the same.
-    for unset in [r#""""#, "7", "null"] {
-        let body = format!(r#"{{"model":"m","prompt_cache_key":"k","user_cache_secret":{unset}}}"#);
-        let (salt, prefix) = scope("client-secret", SPEC_CALLER, &body).await;
-        assert_eq!(salt, client_salt, "{unset}");
-        assert_eq!(prefix, client_prefix, "{unset}");
-    }
-}
-
-#[tokio::test]
-async fn the_cache_scope_uses_the_bearer_credential() {
-    for authorization in [SPEC_CALLER, "bearer test-api-key", " BEARER  test-api-key "] {
-        let (salt, prefix) = scope(SPEC_SECRET, authorization, SPEC_BODY).await;
-        assert_eq!(salt, SPEC_SALT, "{authorization:?}");
-        assert_eq!(prefix.as_deref(), Some(SPEC_PREFIX), "{authorization:?}");
-    }
-    let (no_key_salt, no_key_prefix) = scope(SPEC_SECRET, "", SPEC_BODY).await;
-    for authorization in ["Basic test-api-key", "Bearertest-api-key", "Bearer"] {
-        let (salt, prefix) = scope(SPEC_SECRET, authorization, SPEC_BODY).await;
-        assert_eq!(salt, no_key_salt, "{authorization:?}");
-        assert_eq!(prefix, no_key_prefix, "{authorization:?}");
-    }
-    let (other_salt, other_prefix) = scope(SPEC_SECRET, "Bearer other-api-key", SPEC_BODY).await;
-    assert_ne!(no_key_salt, SPEC_SALT);
-    assert_ne!(other_salt, SPEC_SALT);
-    assert_ne!(no_key_salt, other_salt);
-    assert_ne!(no_key_prefix.as_deref(), Some(SPEC_PREFIX));
-    assert_ne!(other_prefix.as_deref(), Some(SPEC_PREFIX));
-    assert_ne!(no_key_prefix, other_prefix);
-}
-
-/// The tokens of the client specification: two access tokens whose subject
-/// is the credential of its vector, and a token of another type with the
-/// salt that it gives.
-const SPEC_TOKEN: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl";
-const SPEC_MEDIA_TYPE_TOKEN: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU";
-const SPEC_TYPED_JWT: &str =
-    "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkifQ.c2lnbmF0dXJl";
-const SPEC_TYPED_JWT_SALT: &str = "wS6mF4GzU9UiBmthT1fFGDhL0PAgBaPW2pGIs1BID9k";
-
-/// The prefix input of [`SPEC_BODY`]: its `prompt_cache_key`, no tools, no
-/// system message and its user message, each behind its length.
-const SPEC_INPUT: &[u8] = b"\0\0\0\x04spec\0\0\0\0\0\0\0\0\0\0\0\x09\0\0\0\x05hello";
-
-/// A header, a payload and a third part that make an access token of the
-/// subject `test-api-key`.
-const TOKEN_HEADER: &str = r#"{"alg":"ES256","typ":"at+jwt"}"#;
-const TOKEN_PAYLOAD: &str = r#"{"sub":"test-api-key"}"#;
-const TOKEN_SIGNATURE: &str = "c2lnbmF0dXJl";
-
-/// A token of `header` and `payload`, each encoded, and a third part that
-/// is taken as it is.
-fn token(header: &str, payload: &str, signature: &str) -> String {
-    format!(
-        "{}.{}.{signature}",
-        URL_SAFE_NO_PAD.encode(header),
-        URL_SAFE_NO_PAD.encode(payload)
-    )
-}
-
-/// The cache salt and the cache prefix of [`SPEC_BODY`] under
-/// [`SPEC_SECRET`] for `identity`, derived apart from [`shape`].
-fn spec_scope_of(identity: &str) -> (String, Option<String>) {
-    let derived = |info| derive(SPEC_SECRET.as_bytes(), identity.as_bytes(), info).unwrap();
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &derived(CACHE_ROUTE_INFO));
-    (
-        URL_SAFE_NO_PAD.encode(derived(CACHE_SALT_INFO)),
-        Some(lower_hex(hmac::sign(&key, SPEC_INPUT).as_ref())),
-    )
-}
-
-#[tokio::test]
-async fn the_cache_scope_of_an_access_token_is_its_subjects() {
-    let cases = [
-        ("the type at+jwt", SPEC_TOKEN.to_owned()),
-        (
-            "the type application/AT+JWT, other claims and another signature",
-            SPEC_MEDIA_TYPE_TOKEN.to_owned(),
-        ),
-        (
-            "another signature alone",
-            token(TOKEN_HEADER, TOKEN_PAYLOAD, "YW5vdGhlcg"),
-        ),
-        (
-            "a last character with bits of no byte",
-            token(TOKEN_HEADER, TOKEN_PAYLOAD, "YW5vdGhlch"),
-        ),
-        (
-            "a subject that is repeated",
-            token(
-                TOKEN_HEADER,
-                r#"{"sub":"other-api-key","sub":"test-api-key"}"#,
-                TOKEN_SIGNATURE,
-            ),
-        ),
-    ];
-    for (name, credential) in cases {
-        let authorization = format!("Bearer {credential}");
-        let (salt, prefix) = scope(SPEC_SECRET, &authorization, SPEC_BODY).await;
-        assert_eq!(salt, SPEC_SALT, "{name}");
-        assert_eq!(prefix.as_deref(), Some(SPEC_PREFIX), "{name}");
-    }
-
-    let other = token(TOKEN_HEADER, r#"{"sub":"other-api-key"}"#, TOKEN_SIGNATURE);
+async fn a_secret_in_the_body_is_the_root_secret_of_the_members_and_of_the_hints() {
+    let body = r#"{"model":"test-model","user_cache_secret":"caller-secret","messages":[{"role":"user","content":"hello"}]}"#;
+    let (hints, sent) = shaped(CHAT, "", body).await;
     assert_eq!(
-        scope(SPEC_SECRET, &format!("Bearer {other}"), SPEC_BODY).await,
-        scope(SPEC_SECRET, "Bearer other-api-key", SPEC_BODY).await,
-        "another subject has its own salt and its own prefix"
+        hints.as_deref(),
+        Some(
+            "v=1; p=96f672e71f7fa02128d81fabc7801905; u=cf5c904624e953db49539030eef33813; \
+             c=7be92938aa5fc77e498ab3c437baeb4d; n=105"
+        )
+    );
+    let written = members(
+        "Jibuw_wNvK28zqAh_9574GMrWImuWxyQlLYeDjiM8io",
+        "_hQA1NEVjP6qj5RKjRbMnGLFgtOrjrPfz7_F41FzHZA",
+    );
+    assert_eq!(
+        sent,
+        format!(
+            r#"{{"model":"test-model","messages":[{{"role":"user","content":"hello"}}],{written}}}"#
+        )
     );
 }
 
 #[tokio::test]
-async fn the_cache_scope_of_any_other_credential_is_its_own() {
-    assert_eq!(
-        spec_scope_of("test-api-key"),
-        (SPEC_SALT.to_owned(), Some(SPEC_PREFIX.to_owned())),
-        "the derivation that this test repeats is the one of `shape`"
-    );
-    let typed_jwt = format!("Bearer {SPEC_TYPED_JWT}");
-    let (salt, _) = scope(SPEC_SECRET, &typed_jwt, SPEC_BODY).await;
-    assert_eq!(salt, SPEC_TYPED_JWT_SALT);
-
-    let cases = [
-        ("a type that is not at+jwt", SPEC_TYPED_JWT.to_owned()),
-        (
-            "an empty third part",
-            token(TOKEN_HEADER, TOKEN_PAYLOAD, ""),
-        ),
-        (
-            "a third part that is not base64url",
-            token(TOKEN_HEADER, TOKEN_PAYLOAD, "c2lnbmF0dXJl*"),
-        ),
-        (
-            "a padded third part",
-            token(TOKEN_HEADER, TOKEN_PAYLOAD, "c2k="),
-        ),
-        (
-            "two parts",
-            token(TOKEN_HEADER, TOKEN_PAYLOAD, "")
-                .trim_end_matches('.')
-                .to_owned(),
-        ),
-        (
-            "four parts",
-            token(
-                TOKEN_HEADER,
-                TOKEN_PAYLOAD,
-                &format!("{TOKEN_SIGNATURE}.{TOKEN_SIGNATURE}"),
-            ),
-        ),
-        (
-            "a header that is not JSON",
-            token("not JSON", TOKEN_PAYLOAD, TOKEN_SIGNATURE),
-        ),
-        (
-            "a header without a type",
-            token(r#"{"alg":"ES256"}"#, TOKEN_PAYLOAD, TOKEN_SIGNATURE),
-        ),
-        (
-            "a type under another name",
-            token(r#"{"TYP":"at+jwt"}"#, TOKEN_PAYLOAD, TOKEN_SIGNATURE),
-        ),
-        (
-            "a type that only ends as an access token's",
-            token(r#"{"typ":"text/at+jwt"}"#, TOKEN_PAYLOAD, TOKEN_SIGNATURE),
-        ),
-        (
-            "a payload without a subject",
-            token(TOKEN_HEADER, r#"{"exp":1}"#, TOKEN_SIGNATURE),
-        ),
-        (
-            "an empty subject",
-            token(TOKEN_HEADER, r#"{"sub":""}"#, TOKEN_SIGNATURE),
-        ),
-        (
-            "a subject that is not a string",
-            token(TOKEN_HEADER, r#"{"sub":7}"#, TOKEN_SIGNATURE),
-        ),
-        (
-            "a payload that is not an object",
-            token(TOKEN_HEADER, r#"["sub"]"#, TOKEN_SIGNATURE),
-        ),
-    ];
-    for (name, credential) in cases {
-        let authorization = format!("Bearer {credential}");
-        let got = scope(SPEC_SECRET, &authorization, SPEC_BODY).await;
-        assert_eq!(got, spec_scope_of(&credential), "{name}");
+async fn no_credential_changes_the_members_or_the_hints() {
+    let token = "Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl";
+    let without = shaped(CHAT, "", SPEC_BODY).await;
+    assert_eq!(without.0.as_deref(), Some(SPEC_HINTS));
+    for authorization in [
+        "Bearer test-api-key",
+        "Bearer another-key",
+        token,
+        "Basic dTpw",
+    ] {
+        assert_eq!(
+            shaped(CHAT, authorization, SPEC_BODY).await,
+            without,
+            "{authorization}"
+        );
     }
-}
-
-#[tokio::test]
-async fn a_request_that_is_not_keyed_gets_the_salt_and_no_prefix() {
-    let (salt, prefix) = scope(
-        SPEC_SECRET,
-        SPEC_CALLER,
-        r#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#,
-    )
-    .await;
-    assert_eq!(salt, SPEC_SALT);
-    assert_eq!(prefix, None);
 }
 
 #[tokio::test]
 async fn every_other_byte_of_a_rewritten_body_is_the_callers() {
-    let body = r#"{ "seed": 12345678901234567890123, "cache_salt": "theirs", "n": 1.50e0, "user_cache_secret": "s", "model": "m", "nested": {"cache_salt": [ 1 ]} }"#;
-    let shaped = shape(json(CHAT, "", body), None).await.unwrap();
-    let salt = member(&shaped, CACHE_SALT_FIELD).unwrap();
+    let body = r#"{ "seed": 12345678901234567890123, "cache_salt": "theirs", "n": 1.50e0, "user_cache_secret": "", "model": "m", "nested": {"cache_salt": [ 1 ]} }"#;
+    let request = json(CHAT, "", body);
+    let shaped = shape(request, secret(SPEC_SECRET).as_ref()).await.unwrap();
     assert_eq!(
         sent(&shaped),
         format!(
-            r#"{{"seed":12345678901234567890123,"n":1.50e0,"model":"m","nested":{{"cache_salt": [ 1 ]}},"cache_salt":{salt}}}"#
+            r#"{{"seed":12345678901234567890123,"n":1.50e0,"model":"m","nested":{{"cache_salt": [ 1 ]}},{}}}"#,
+            members(SENT_SECRET, SENT_SALT)
         )
     );
     assert_eq!(header(&shaped, &MODEL_HEADER), Some("m"));
+    assert_eq!(
+        header(&shaped, &CACHE_HINTS_HEADER),
+        Some(format!("v=1; {P}; n={}", body.len()).as_str())
+    );
 }
 
 #[tokio::test]
-async fn without_a_secret_a_body_is_not_changed_and_a_callers_prefix_is_kept() {
-    let mut request = json(CHAT, SPEC_CALLER, SPEC_BODY);
+async fn without_a_secret_a_body_is_not_changed_and_a_callers_hints_are_kept() {
+    let mut request = json(CHAT, "", SPEC_BODY);
     request
         .headers_mut()
-        .insert(CACHE_PREFIX_HEADER, HeaderValue::from_static("theirs"));
+        .insert(CACHE_HINTS_HEADER, HeaderValue::from_static("theirs"));
     for no_secret in [None, secret("")] {
         let shaped = shape(request.try_clone().unwrap(), no_secret.as_ref())
             .await
             .unwrap();
         assert_eq!(header(&shaped, &MODEL_HEADER), Some("test-model"));
-        assert_eq!(header(&shaped, &CACHE_PREFIX_HEADER), Some("theirs"));
+        assert_eq!(header(&shaped, &CACHE_HINTS_HEADER), Some("theirs"));
         assert_eq!(sent(&shaped), SPEC_BODY);
     }
 }
 
 #[tokio::test]
-async fn an_endpoint_without_a_prompt_gets_the_model_and_nothing_else() {
-    let body = r#"{"model":"embedder","input":"text","user_cache_secret":"theirs"}"#;
-    let mut request = json(EMBEDDINGS, SPEC_CALLER, body);
-    request
-        .headers_mut()
-        .insert(CACHE_PREFIX_HEADER, HeaderValue::from_static("theirs"));
-    let shaped = shape(request, secret(SPEC_SECRET).as_ref()).await.unwrap();
-    assert_eq!(header(&shaped, &MODEL_HEADER), Some("embedder"));
-    assert_eq!(header(&shaped, &CACHE_PREFIX_HEADER), Some("theirs"));
-    assert_eq!(sent(&shaped), body);
-}
-
-#[tokio::test]
-async fn a_callers_headers_are_kept_or_replaced_as_the_secret_says() {
-    let with = |prefix: &'static str, body: &str| {
-        let mut request = json(CHAT, SPEC_CALLER, body);
+async fn a_callers_hints_are_replaced_where_the_body_gets_its_members_and_kept_elsewhere() {
+    let with = |url: &str, body: &str| {
+        let mut request = json(url, "", body);
         let headers = request.headers_mut();
         headers.insert(MODEL_HEADER, HeaderValue::from_static("theirs"));
-        headers.insert(CACHE_PREFIX_HEADER, HeaderValue::from_static(prefix));
+        headers.insert(CACHE_HINTS_HEADER, HeaderValue::from_static("theirs"));
         request
     };
-    let keyed = shape(with("theirs", SPEC_BODY), secret(SPEC_SECRET).as_ref())
+    let replaced = shape(with(CHAT, SPEC_BODY), secret(SPEC_SECRET).as_ref())
         .await
         .unwrap();
-    assert_eq!(header(&keyed, &MODEL_HEADER), Some("theirs"));
-    assert_eq!(header(&keyed, &CACHE_PREFIX_HEADER), Some(SPEC_PREFIX));
+    assert_eq!(header(&replaced, &MODEL_HEADER), Some("theirs"));
+    assert_eq!(header(&replaced, &CACHE_HINTS_HEADER), Some(SPEC_HINTS));
 
-    let unkeyed = shape(
-        with("theirs", r#"{"model":"m","messages":[]}"#),
-        secret(SPEC_SECRET).as_ref(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(header(&unkeyed, &MODEL_HEADER), Some("theirs"));
-    assert_eq!(header(&unkeyed, &CACHE_PREFIX_HEADER), None);
+    let body = r#"{"model":"embedder","input":"text","user_cache_secret":"theirs"}"#;
+    for (url, body) in [(EMBEDDINGS, body), (CHAT, "not json")] {
+        let kept = shape(with(url, body), secret(SPEC_SECRET).as_ref())
+            .await
+            .unwrap();
+        assert_eq!(header(&kept, &MODEL_HEADER), Some("theirs"));
+        assert_eq!(header(&kept, &CACHE_HINTS_HEADER), Some("theirs"));
+        assert_eq!(sent(&kept), body);
+    }
 }
 
 #[tokio::test]
@@ -410,11 +468,14 @@ async fn a_body_that_is_not_one_json_object_is_sent_as_it_is_without_headers() {
         r#"{"model":"a""#,
         r#"{"model":"a"} {}"#,
     ] {
-        let shaped = shape(json(CHAT, SPEC_CALLER, body), secret(SPEC_SECRET).as_ref())
-            .await
-            .unwrap();
+        let shaped = shape(
+            json(CHAT, "Bearer test-api-key", body),
+            secret(SPEC_SECRET).as_ref(),
+        )
+        .await
+        .unwrap();
         assert_eq!(header(&shaped, &MODEL_HEADER), None, "{body:?}");
-        assert_eq!(header(&shaped, &CACHE_PREFIX_HEADER), None, "{body:?}");
+        assert_eq!(header(&shaped, &CACHE_HINTS_HEADER), None, "{body:?}");
         assert_eq!(sent(&shaped), body);
     }
     let not_utf8 = post(CHAT, JSON_MEDIA_TYPE, b"{\"model\":\"\xff\"}".to_vec());
@@ -462,7 +523,7 @@ async fn a_body_that_repeats_a_member_that_the_client_reads_is_refused() {
     ];
     for (body, message) in cases {
         for url in [CHAT, EMBEDDINGS] {
-            let mut request = json(url, SPEC_CALLER, body);
+            let mut request = json(url, "Bearer test-api-key", body);
             request
                 .headers_mut()
                 .insert(MODEL_HEADER, HeaderValue::from_static("test-model"));
@@ -502,8 +563,8 @@ async fn a_streamed_json_body_is_read_and_can_be_sent_again() {
     );
     let shaped = shape(request, secret(SPEC_SECRET).as_ref()).await.unwrap();
     assert_eq!(header(&shaped, &MODEL_HEADER), Some("test-model"));
-    assert!(header(&shaped, &CACHE_PREFIX_HEADER).is_some());
-    assert!(member(&shaped, CACHE_SALT_FIELD).is_some());
+    assert!(header(&shaped, &CACHE_HINTS_HEADER).is_some());
+    assert!(sent(&shaped).contains(&members(SENT_SECRET, SENT_SALT)));
     assert!(shaped.try_clone().is_some());
 
     let unchanged = post(
@@ -612,7 +673,7 @@ async fn an_upload_names_its_one_model_field_and_is_sent_as_it_is() {
     ] {
         let shaped = shape(request, secret(SPEC_SECRET).as_ref()).await.unwrap();
         assert_eq!(header(&shaped, &MODEL_HEADER), Some("whisper"));
-        assert_eq!(header(&shaped, &CACHE_PREFIX_HEADER), None);
+        assert_eq!(header(&shaped, &CACHE_HINTS_HEADER), None);
         assert_eq!(sent(&shaped), body);
         assert!(shaped.try_clone().is_some(), "the upload can be sent again");
     }
@@ -692,20 +753,4 @@ async fn a_body_over_its_limit_is_refused_as_it_is_read() {
     let mut request = post(UPLOAD_URL, "multipart/form-data; boundary=b", "123456789");
     let error = buffer(&mut request, Some(8)).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Configuration);
-}
-
-#[test]
-fn the_bearer_credential_is_trimmed_and_its_scheme_is_in_any_case() {
-    let credential = |authorization: &'static str| {
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, HeaderValue::from_static(authorization));
-        bearer_credential(&headers).to_vec()
-    };
-    assert_eq!(credential("Bearer key"), b"key");
-    assert_eq!(credential("bEaReR \t key \t"), b"key");
-    assert_eq!(credential("Bearer a b"), b"a b");
-    for other in ["Basic key", "Bearer", "Bearerkey", "", "key"] {
-        assert_eq!(credential(other), b"", "{other:?}");
-    }
-    assert_eq!(bearer_credential(&HeaderMap::new()), b"");
 }

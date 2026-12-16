@@ -14,7 +14,7 @@ use tokio::sync::Notify;
 use super::{AttestedClient, Settings};
 use crate::error::{Error, ErrorKind};
 use crate::internal::enclave::{Config, Enclave, Fetch};
-use crate::internal::testing::{EPOCH, Record, Script, Step, record, tokio_clock};
+use crate::internal::testing::{EPOCH, Record, Script, Step, cache_members, record, tokio_clock};
 use crate::internal::transport::{Failure, Mode, RoundTrip, Transport};
 use crate::internal::{BoxFuture, Clock};
 use crate::options::{Secret, TransportMode};
@@ -862,39 +862,41 @@ async fn the_secret_is_added_to_the_bodies_that_carry_it_and_to_no_other() {
             Answer::Text("ok")
         })
         .await;
+        let members = cache_members("s3cret");
         let cases = [
             (
                 "https://enclave.example.com/v1/chat/completions",
                 r#"{"model":"m","seed":12345678901234567890}"#,
-                r#"{"model":"m","seed":12345678901234567890,"user_cache_secret":"s3cret"}"#,
+                format!(r#"{{"model":"m","seed":12345678901234567890,{members}}}"#),
             ),
             (
                 "https://enclave.example.com/v1/responses?stream=true",
-                r#"{"user_cache_secret":""}"#,
-                r#"{"user_cache_secret":"s3cret"}"#,
+                r#"{"user_cache_secret":"","cache_salt":"theirs"}"#,
+                format!("{{{members}}}"),
             ),
             (
                 "https://enclave.example.com/v1/completions",
                 r#"{"user_cache_secret":"per-user"}"#,
-                r#"{"user_cache_secret":"per-user"}"#,
+                format!("{{{}}}", cache_members("per-user")),
             ),
             (
                 "https://enclave.example.com/v1/chat/completions",
                 "not json",
-                "not json",
+                "not json".to_owned(),
             ),
             (
                 "https://enclave.example.com/v1/embeddings",
-                r#"{"model":"m"}"#,
-                r#"{"model":"m"}"#,
+                r#"{"model":"m","user_cache_secret":"per-user"}"#,
+                r#"{"model":"m","user_cache_secret":"per-user"}"#.to_owned(),
             ),
         ];
-        for (url, body, _) in cases {
-            post(&f.client, url).body(body).send().await.expect(url);
+        for (url, body, _) in &cases {
+            post(&f.client, url).body(*body).send().await.expect(url);
         }
         let sent = f.sent();
-        for (sent, (url, _, expected)) in sent.iter().zip(cases) {
-            assert_eq!(sent.text(), expected, "{url}");
+        for (sent, (url, _, expected)) in sent.iter().zip(&cases) {
+            assert_eq!(&sent.text(), expected, "{url}");
+            assert!(!sent.text().contains("s3cret"), "{url}");
         }
     })
     .await
@@ -941,7 +943,7 @@ async fn a_streamed_body_is_read_and_gets_the_secret_too() {
         let sent = f.sent();
         assert_eq!(
             sent[0].text(),
-            r#"{"model":"m","user_cache_secret":"s3cret"}"#
+            format!(r#"{{"model":"m",{}}}"#, cache_members("s3cret"))
         );
         // Without a change the body stays a stream.
         assert!(sent[1].streamed && sent[1].body.is_none());
@@ -971,7 +973,10 @@ async fn a_streamed_body_can_be_sent_again_only_when_it_got_the_secret() {
             .await
             .expect("the body with the secret is held in memory");
         assert_eq!(f.bindings(), ["before", "after"]);
-        assert_eq!(f.sent()[1].text(), r#"{"user_cache_secret":"s3cret"}"#);
+        assert_eq!(
+            f.sent()[1].text(),
+            format!("{{{}}}", cache_members("s3cret"))
+        );
 
         let f = fake(
             vec![ready("before"), later("after")],
@@ -1030,7 +1035,7 @@ async fn a_declared_length_follows_the_body_and_a_replay_carries_the_secret() {
             .send()
             .await
             .expect("healed");
-        let expected = r#"{"user_cache_secret":"s3cret"}"#;
+        let expected = format!("{{{}}}", cache_members("s3cret"));
         for sent in f.sent() {
             assert_eq!(sent.text(), expected, "{}", sent.binding);
             assert_eq!(
@@ -2382,7 +2387,7 @@ mod over_ehbp {
         let seen = server.seen();
         assert_eq!(
             String::from_utf8_lossy(&seen[0].body),
-            r#"{"model":"m","user_cache_secret":"s3cret-scope"}"#
+            format!(r#"{{"model":"m",{}}}"#, cache_members("s3cret-scope"))
         );
         assert!(seen[0].sealed);
         assert!(!String::from_utf8_lossy(&seen[0].wire).contains("s3cret-scope"));
@@ -2513,7 +2518,7 @@ mod over_ehbp {
         .expect("healed");
         assert_eq!(
             soon(response.text()).await.unwrap(),
-            r#"echo:{"n":1,"user_cache_secret":"scope"}"#
+            format!(r#"echo:{{"n":1,{}}}"#, cache_members("scope"))
         );
         assert_eq!(script.calls(), 2);
         // The first attempt could not be opened; the replay could.

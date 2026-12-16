@@ -1,20 +1,42 @@
-//! The input of a request's cache prefix: what Tinfoil's inference router
-//! keys a request on, under the router's bounds, so that a gateway keeps
-//! on one replica the requests that a router keeps on one.
+//! The cache hints of a request: keyed tokens of what makes two requests
+//! share a prompt prefix, by which a gateway keeps such requests on one
+//! replica without learning what they say.
 
 use std::collections::BTreeMap;
 
+use aws_lc_rs::hmac;
 use serde_json::value::RawValue;
 
-use crate::internal::transport::cachesecret::Members;
+use crate::error::Error;
+use crate::internal::fetch::lower_hex;
+use crate::internal::transport::cachesecret::{Members, derive};
 
-/// The bytes that the flattened tools, system message and first user
-/// message share.
-pub(crate) const PREFIX_WINDOW_BYTES: usize = 1024;
+/// What the key of the tokens is derived under, from the root secret.
+const HINTS_INFO: &[u8] = b"tinfoil/client-cache-hints/v1";
 
-/// The least prompt size that carries a prefix without a
-/// `prompt_cache_key`.
-pub(crate) const MIN_PREFIX_PROMPT_BYTES: usize = 4096;
+/// The first member of the hints, which names their format.
+const VERSION: &str = "v=1";
+
+/// What leads the last member of the hints, the size of the body, which
+/// grows with a conversation.
+pub(crate) const SIZE_MEMBER: &str = "; n=";
+
+/// The bytes of a keyed hash that make a token.
+const TOKEN_BYTES: usize = 16;
+
+/// The letters of the tokens: of the cache partition, of the
+/// `prompt_cache_key`, of the tools, of the system message, of the first
+/// user message within its budget, and of that whole message.
+const PARTITION: &str = "p";
+const CACHE_KEY: &str = "k";
+const TOOLS: &str = "t";
+const SYSTEM: &str = "s";
+const USER: &str = "u";
+const WHOLE_USER: &str = "c";
+
+/// The bytes of the tools, of the system message and of the first user
+/// message that a token covers, each for itself.
+const FIELD_BUDGET_BYTES: usize = 1024;
 
 /// The size of the length that goes in front of each frame.
 const LENGTH_BYTES: usize = 4;
@@ -57,7 +79,7 @@ impl Endpoint {
 }
 
 /// A JSON value. A number is its token as the body writes it, so that a
-/// prefix does not depend on how a language prints a number.
+/// hint does not depend on how a language prints a number.
 #[derive(Debug, PartialEq)]
 enum Json<'a> {
     Null,
@@ -100,11 +122,6 @@ fn read<'a>(raw: &'a RawValue, depth: usize) -> Option<Json<'a>> {
     })
 }
 
-/// Whether `value` is there: neither absent nor `null`.
-fn present(value: Option<&Json<'_>>) -> bool {
-    !matches!(value, None | Some(Json::Null))
-}
-
 /// The `content` of the first element of `messages` that is an object
 /// whose `role` is one of `roles`.
 fn first_content<'j, 'a>(messages: &'j [Json<'a>], roles: &[&str]) -> Option<&'j Json<'a>> {
@@ -120,34 +137,6 @@ fn first_content<'j, 'a>(messages: &'j [Json<'a>], roles: &[&str]) -> Option<&'j
             _ => None,
         }
     })?
-}
-
-/// The bytes of the strings in `value`, at any depth.
-fn size(value: Option<&Json<'_>>) -> usize {
-    match value {
-        Some(Json::String(text)) => text.len(),
-        Some(Json::Array(items)) => items
-            .iter()
-            .fold(0, |sum: usize, item| sum.saturating_add(size(Some(item)))),
-        Some(Json::Object(members)) => members.values().fold(0, |sum: usize, member| {
-            sum.saturating_add(size(Some(member)))
-        }),
-        _ => 0,
-    }
-}
-
-/// The size of the `content` of each object element of a list of
-/// messages, and of any other value itself.
-fn content_size(value: Option<&Json<'_>>) -> usize {
-    let Some(Json::Array(messages)) = value else {
-        return size(value);
-    };
-    messages
-        .iter()
-        .fold(0, |sum: usize, message| match message {
-            Json::Object(message) => sum.saturating_add(size(message.get("content"))),
-            _ => sum,
-        })
 }
 
 /// Appends `content` behind its length as a 4-byte big-endian integer.
@@ -198,20 +187,33 @@ fn append_flattened(out: &mut Vec<u8>, value: &Json<'_>, budget: usize) {
     }
 }
 
-/// The bytes that the cache prefix of a request to `endpoint` is the HMAC
-/// of, or `None` for a request that carries no prefix. `member` returns
-/// the value of a member of the request's body.
+/// The frames of `value` within `budget`, and nothing for a value that is
+/// missing.
+fn flattened(value: Option<&Json<'_>>, budget: usize) -> Vec<u8> {
+    let mut flat = Vec::new();
+    if let Some(value) = value {
+        append_flattened(&mut flat, value, budget);
+    }
+    flat
+}
+
+/// The cache hints of a request to `endpoint` whose body has `size` bytes,
+/// under the root secret `root`. `member` returns the value of a member
+/// of the body.
 ///
-/// The input is the `prompt_cache_key`, then the tools, the system
-/// message and the first user message, each flattened into what the ones
-/// before it left of [`PREFIX_WINDOW_BYTES`], and each behind its length.
-/// A request is keyed, and so has an input, when its `prompt_cache_key`
-/// is a non-empty string, or when its prompt measures at least
-/// [`MIN_PREFIX_PROMPT_BYTES`] and one of the three fields is there.
-pub(crate) fn prefix_input<'a>(
+/// The hints are `v=1`, then a token for the cache partition (`p`), for
+/// the `prompt_cache_key` (`k`), for the tools (`t`), the system message
+/// (`s`) and the first user message (`u`), each flattened within
+/// [`FIELD_BUDGET_BYTES`] of its own, and for the whole first user message
+/// (`c`), then the size (`n`). A token is the first [`TOKEN_BYTES`] of the
+/// HMAC of its letter, a zero byte and its input, under a key that is
+/// derived from the root secret, and is left out when its input is empty.
+pub(crate) fn cache_hints<'a>(
     endpoint: Endpoint,
     member: impl Fn(&str) -> Option<&'a RawValue>,
-) -> Option<Vec<u8>> {
+    root: &[u8],
+    size: usize,
+) -> Result<String, Error> {
     let value = |name: &str| member(name).and_then(|raw| read(raw, 0));
     let key = match value(PROMPT_CACHE_KEY) {
         Some(Json::String(key)) => key,
@@ -223,48 +225,55 @@ pub(crate) fn prefix_input<'a>(
         Endpoint::Completions => (value("prompt"), None),
         Endpoint::Responses => (value("instructions"), value("input")),
     };
-    let (system, user, prompt_size) = match endpoint {
-        Endpoint::ChatCompletions => {
-            let (system, user) = match &first {
-                Some(Json::Array(messages)) => (
-                    first_content(messages, &SYSTEM_ROLES),
-                    first_content(messages, &USER_ROLES),
-                ),
-                _ => (None, None),
-            };
-            (system, user, content_size(first.as_ref()))
-        }
-        Endpoint::Completions => (None, first.as_ref(), size(first.as_ref())),
+    let (system, user) = match endpoint {
+        Endpoint::ChatCompletions => match &first {
+            Some(Json::Array(messages)) => (
+                first_content(messages, &SYSTEM_ROLES),
+                first_content(messages, &USER_ROLES),
+            ),
+            _ => (None, None),
+        },
+        Endpoint::Completions => (None, first.as_ref()),
         Endpoint::Responses => {
-            let user = match &second {
-                Some(Json::Array(input)) => first_content(input, &USER_ROLES),
-                Some(Json::String(_)) => second.as_ref(),
-                _ => None,
-            };
-            let measured = size(first.as_ref()).saturating_add(content_size(second.as_ref()));
-            (first.as_ref(), user, measured)
+            // Without `instructions`, the system prompt is an item of
+            // `input`.
+            let instructions = first.as_ref().filter(|json| **json != Json::Null);
+            match &second {
+                Some(Json::Array(input)) => (
+                    instructions.or_else(|| first_content(input, &SYSTEM_ROLES)),
+                    first_content(input, &USER_ROLES),
+                ),
+                Some(Json::String(_)) => (instructions, second.as_ref()),
+                _ => (instructions, None),
+            }
         }
     };
-    let prompt_size = prompt_size.saturating_add(size(tools.as_ref()));
-    let fields = [tools.as_ref(), system, user];
-    let covered = fields.iter().any(|field| present(*field));
-    if key.is_empty() && (prompt_size < MIN_PREFIX_PROMPT_BYTES || !covered) {
-        return None;
-    }
-    let mut input = Vec::new();
-    append_length_prefixed(&mut input, key.as_bytes());
-    let mut budget = PREFIX_WINDOW_BYTES;
-    for field in fields {
-        let mut flat = Vec::new();
-        if let Some(field) = field {
-            append_flattened(&mut flat, field, budget);
+    let fields = [
+        (CACHE_KEY, key.into_bytes()),
+        (TOOLS, flattened(tools.as_ref(), FIELD_BUDGET_BYTES)),
+        (SYSTEM, flattened(system, FIELD_BUDGET_BYTES)),
+        (USER, flattened(user, FIELD_BUDGET_BYTES)),
+        (WHOLE_USER, flattened(user, usize::MAX)),
+    ];
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &derive(root, HINTS_INFO)?);
+    let token = |name: &str, input: &[u8]| {
+        let mut hash = hmac::Context::with_key(&key);
+        hash.update(name.as_bytes());
+        hash.update(&[0]);
+        hash.update(input);
+        let hash = hash.sign();
+        let token = hash.as_ref().get(..TOKEN_BYTES).unwrap_or_default();
+        format!("; {name}={}", lower_hex(token))
+    };
+    let mut hints = format!("{VERSION}{}", token(PARTITION, &[]));
+    for (name, input) in &fields {
+        if !input.is_empty() {
+            hints.push_str(&token(name, input));
         }
-        budget = budget.saturating_sub(flat.len());
-        append_length_prefixed(&mut input, &flat);
     }
-    Some(input)
+    Ok(format!("{hints}{SIZE_MEMBER}{size}"))
 }
 
 #[cfg(test)]
-#[path = "prefix_tests.rs"]
+#[path = "hints_tests.rs"]
 mod tests;

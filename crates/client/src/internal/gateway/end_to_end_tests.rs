@@ -17,11 +17,10 @@ use crate::internal::transport::ehbp::tests::{
 const SECRET: &str = "test-secret";
 const CALLER: &str = "Bearer test-api-key";
 const BODY: &str = r#"{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"#;
-const SALT: &str = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8";
-const PREFIX: &str = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0";
-/// Two access tokens of the subject `test-api-key`.
-const TOKEN: &str = "Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl";
-const RENEWED_TOKEN: &str = "Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU";
+/// What is sent for [`SECRET`], and the cache hints of [`BODY`] under it.
+const SENT_SECRET: &str = "KqdnLRGE_WzkenhJak71wArWVJYxTL01IFGkqxcX3Q4";
+const SENT_SALT: &str = "F2pNViQ1aUPagy4IE_5pVQqz2FJKADsdYuTEsV0tFes";
+const HINTS: &str = "v=1; p=2887dac03c29918ecc3f73d87cbdcb32; k=51bdb59471bd66de059ebb31078d37a3; u=547ca5cd239b55d21b629ae556826be4; c=36a2a06026fdd9f98935dbc585c5c944; n=95";
 const ONE: &str = "0123456789abcdef0123456789abcdef";
 const TWO: &str = "fedcba9876543210fedcba9876543210";
 const SELECTED_DOCUMENT: &str = "the document of the selected replica";
@@ -163,7 +162,7 @@ async fn a_request_is_sealed_to_the_replica_that_the_gateway_selects() {
     assert_eq!(nonce.len(), 2 * NONCE_SIZE);
     assert_eq!(selection.header("x-tinfoil-model"), Some(MODEL));
     assert_eq!(selection.header("authorization"), Some(CALLER));
-    assert_eq!(selection.header("x-tinfoil-cache-prefix"), Some(PREFIX));
+    assert_eq!(selection.header("x-tinfoil-cache-hints"), Some(HINTS));
     assert!(selection.header("tinfoil-sdk").is_some());
     assert!(!selection.sealed);
 
@@ -175,7 +174,7 @@ async fn a_request_is_sealed_to_the_replica_that_the_gateway_selects() {
     assert!(sealed.sealed);
     assert_eq!(sealed.header("x-tinfoil-seal"), Some(ONE));
     assert_eq!(sealed.header("x-tinfoil-model"), Some(MODEL));
-    assert_eq!(sealed.header("x-tinfoil-cache-prefix"), Some(PREFIX));
+    assert_eq!(sealed.header("x-tinfoil-cache-hints"), Some(HINTS));
     assert_eq!(
         sealed.header("x-tinfoil-enclave-url"),
         Some(format!("https://{ONE}").as_str())
@@ -184,7 +183,7 @@ async fn a_request_is_sealed_to_the_replica_that_the_gateway_selects() {
     assert_eq!(
         String::from_utf8(sealed.body.clone()).unwrap(),
         format!(
-            r#"{{"model":"test-model","prompt_cache_key":"spec","messages":[{{"role":"user","content":"hello"}}],"cache_salt":"{SALT}"}}"#
+            r#"{{"model":"test-model","prompt_cache_key":"spec","messages":[{{"role":"user","content":"hello"}}],"user_cache_secret":"{SENT_SECRET}","cache_salt":"{SENT_SALT}"}}"#
         )
     );
     for request in &seen {
@@ -213,54 +212,6 @@ async fn a_request_is_sealed_to_the_replica_that_the_gateway_selects() {
             .starts_with("/mount/replica-attestation?nonce=")
     );
     assert_ne!(query(&seen[3].target, "nonce").unwrap(), nonce);
-}
-
-/// Two access tokens of one subject share a cache salt and a cache prefix,
-/// and nothing else: each is its own caller, asks for its own replica and
-/// goes to the gateway as it is.
-#[tokio::test]
-async fn tokens_of_one_subject_share_a_cache_scope_and_nothing_else() {
-    let hpke = key(6);
-    let server = serve(&hpke, |seen| {
-        gateway_answer(seen).unwrap_or_else(|| Reply::ok("a sealed answer"))
-    })
-    .await;
-    let client = client(&server, &hpke, None);
-    for authorization in [TOKEN, RENEWED_TOKEN] {
-        let mut request = chat(&server);
-        request
-            .headers_mut()
-            .insert(AUTHORIZATION, HeaderValue::from_static(authorization));
-        client.execute(request).await.unwrap();
-    }
-
-    let seen = server.seen();
-    let sent: Vec<_> = seen
-        .iter()
-        .map(|seen| {
-            (
-                seen.target.split('?').next().unwrap(),
-                seen.header("authorization"),
-                seen.header("x-tinfoil-cache-prefix"),
-            )
-        })
-        .collect();
-    let selection = "/mount/replica-attestation";
-    let sealed = "/mount/v1/chat/completions";
-    assert_eq!(
-        sent,
-        [
-            (selection, Some(TOKEN), Some(PREFIX)),
-            (sealed, Some(TOKEN), Some(PREFIX)),
-            (selection, Some(RENEWED_TOKEN), Some(PREFIX)),
-            (sealed, Some(RENEWED_TOKEN), Some(PREFIX)),
-        ],
-        "a renewed token is another caller, with the prefix of the subject"
-    );
-    for sealed in [&seen[1], &seen[3]] {
-        let body: serde_json::Value = serde_json::from_slice(&sealed.body).unwrap();
-        assert_eq!(body["cache_salt"], SALT);
-    }
 }
 
 /// The gateway's refusal to select a replica is its answer to the request:
@@ -525,7 +476,7 @@ async fn the_model_list_is_the_gateways_answer_and_a_redirect_is_not_followed() 
     for name in [
         "x-tinfoil-seal",
         "x-tinfoil-model",
-        "x-tinfoil-cache-prefix",
+        "x-tinfoil-cache-hints",
         "ehbp-encapsulated-key",
     ] {
         assert_eq!(seen[0].header(name), None, "{name}");

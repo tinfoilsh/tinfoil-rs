@@ -384,7 +384,7 @@ fn files(model: &str, authorization: &str, prefix: &str) -> Request {
         headers.insert(AUTHORIZATION, HeaderValue::from_str(authorization).unwrap());
     }
     if !prefix.is_empty() {
-        headers.insert(CACHE_PREFIX_HEADER, HeaderValue::from_str(prefix).unwrap());
+        headers.insert(CACHE_HINTS_HEADER, HeaderValue::from_str(prefix).unwrap());
     }
     request
 }
@@ -587,11 +587,8 @@ async fn a_seal_redirect_is_followed_and_the_replica_joins_the_callers() {
     assert_eq!(second.body, first.body, "with the identical shaped body");
     let shaped = String::from_utf8(second.body.clone().unwrap()).unwrap();
     assert!(shaped.contains(r#""cache_salt":""#), "{shaped}");
-    let prefix = second.header("x-tinfoil-cache-prefix").unwrap().to_owned();
-    assert_eq!(
-        first.header("x-tinfoil-cache-prefix"),
-        Some(prefix.as_str())
-    );
+    let prefix = second.header("x-tinfoil-cache-hints").unwrap().to_owned();
+    assert_eq!(first.header("x-tinfoil-cache-hints"), Some(prefix.as_str()));
     assert_eq!(second.header("x-tinfoil-model"), Some(MODEL));
 
     *fake.reply.lock().unwrap() = None;
@@ -802,11 +799,7 @@ async fn a_request_for_the_model_list_goes_to_the_gateway_as_it_is() {
         let (method, url, headers) = fake.world(|world| world.listed.last().cloned().unwrap());
         assert_eq!((method, url.as_str()), (Method::GET, target));
         assert_eq!(headers[AUTHORIZATION], "Bearer one");
-        for routing in [
-            "x-tinfoil-seal",
-            "x-tinfoil-model",
-            "x-tinfoil-cache-prefix",
-        ] {
+        for routing in ["x-tinfoil-seal", "x-tinfoil-model", "x-tinfoil-cache-hints"] {
             assert!(!headers.contains_key(routing), "{routing}");
         }
     }
