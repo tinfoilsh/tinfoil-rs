@@ -160,7 +160,6 @@ async fn a_request_is_sealed_to_the_replica_that_the_gateway_selects() {
     assert_eq!(selection.header("x-tinfoil-model"), Some(MODEL));
     assert_eq!(selection.header("authorization"), Some(CALLER));
     assert_eq!(selection.header("x-tinfoil-cache-hints"), Some(HINTS));
-    assert!(selection.header("tinfoil-sdk").is_some());
     assert!(!selection.sealed);
 
     let sealed = &seen[1];
@@ -184,6 +183,11 @@ async fn a_request_is_sealed_to_the_replica_that_the_gateway_selects() {
         )
     );
     for request in &seen {
+        assert_eq!(request.header("tinfoil-sdk"), Some(sdkinfo::NAME));
+        assert_eq!(
+            request.header("tinfoil-sdk-version"),
+            Some(sdkinfo::VERSION)
+        );
         let wire = String::from_utf8_lossy(&request.wire);
         assert!(!wire.contains(SECRET) && !wire.contains("hello"));
         for (name, value) in &request.headers {
@@ -408,6 +412,9 @@ async fn a_seal_redirect_fetches_the_named_replicas_document_through_the_gateway
             "/mount/v1/chat/completions",
         ]
     );
+    for request in &seen {
+        assert_eq!(request.header("tinfoil-sdk"), Some(sdkinfo::NAME));
+    }
     let relayed = &seen[2];
     assert_eq!(query(&relayed.target, "enclave").as_deref(), Some(TWO));
     assert_eq!(
@@ -502,6 +509,11 @@ async fn the_model_list_is_the_gateways_answer_and_a_redirect_is_not_followed() 
     ] {
         assert_eq!(seen[0].header(name), None, "{name}");
     }
+    assert_eq!(seen[0].header("tinfoil-sdk"), Some(sdkinfo::NAME));
+    assert_eq!(
+        seen[0].header("tinfoil-sdk-version"),
+        Some(sdkinfo::VERSION)
+    );
 
     // The gateway's redirect is the response: the credential goes nowhere
     // else.

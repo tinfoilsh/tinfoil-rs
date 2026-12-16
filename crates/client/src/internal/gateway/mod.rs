@@ -23,13 +23,13 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, Request, Response, ResponseBuilderExt, StatusCode, Url};
 
 use crate::error::{Error, ErrorKind};
-use crate::internal::BoxFuture;
 use crate::internal::attested::{send_through, within};
 use crate::internal::enclave::Evidence;
 use crate::internal::fetch::{self, never_proxied, route};
 use crate::internal::transport::ehbp::check_request;
 use crate::internal::transport::origin::allowed_origins;
 use crate::internal::transport::{Failure, Mode, RoundTrip};
+use crate::internal::{BoxFuture, sdkinfo};
 use crate::options::{Notify, Secret};
 use crate::request::{Execute, ResponseFuture};
 use crate::verifier::{NONCE_SIZE, VerificationReport};
@@ -90,6 +90,8 @@ pub(crate) struct Config<V: Evidence> {
 
 /// Seals each request to a verified replica of the model that it names.
 ///
+/// - **The SDK's name.** Every request to the gateway carries the SDK's
+///   name and version ([`sdkinfo::name_in`]).
 /// - **The model list.** A `GET` without a body whose path ends in
 ///   `/models` names no model and has nothing to seal: it goes to the
 ///   gateway as it is, without a routing header, and the gateway's
@@ -535,11 +537,12 @@ impl<V: Evidence> Inner<V> {
 
     /// Shapes `request`, seals it to the replica of its key, and follows
     /// the gateway's seal redirects.
-    async fn send(&self, request: Request) -> Result<Response, Failure> {
+    async fn send(&self, mut request: Request) -> Result<Response, Failure> {
         // Each replica's transport makes the same check; making it here
         // refuses a request before a catalog is read or a replica
         // verified.
         check_request(&request)?;
+        sdkinfo::name_in(request.headers_mut());
         if lists_models(&request) {
             return self.config.plain.round_trip(request).await;
         }

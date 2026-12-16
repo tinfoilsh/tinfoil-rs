@@ -426,6 +426,8 @@ async fn the_gateway_selects_the_replica_of_a_request_that_the_client_remembers_
     let sent = fake.world(|world| world.sent[0].clone());
     assert_eq!(sent.header("x-tinfoil-seal"), Some("first"));
     assert_eq!(sent.header("expect"), None);
+    assert_eq!(sent.header("tinfoil-sdk"), Some(sdkinfo::NAME));
+    assert_eq!(sent.header("tinfoil-sdk-version"), Some(sdkinfo::VERSION));
 
     // The same hints with another size, as on a later turn, and under any
     // credential, are the same key.
@@ -805,9 +807,9 @@ async fn a_request_for_the_model_list_goes_to_the_gateway_as_it_is() {
         "https://gateway.example/models",
     ] {
         let mut request = Request::new(Method::GET, Url::parse(target).unwrap());
-        request
-            .headers_mut()
-            .insert(AUTHORIZATION, HeaderValue::from_static("Bearer one"));
+        let headers = request.headers_mut();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer one"));
+        headers.insert("tinfoil-sdk", HeaderValue::from_static("theirs"));
         let response = fake.send(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-gateway"], "yes");
@@ -822,6 +824,9 @@ async fn a_request_for_the_model_list_goes_to_the_gateway_as_it_is() {
         for routing in ["x-tinfoil-seal", "x-tinfoil-model", "x-tinfoil-cache-hints"] {
             assert!(!headers.contains_key(routing), "{routing}");
         }
+        assert_eq!(headers.get_all("tinfoil-sdk").iter().count(), 1);
+        assert_eq!(headers["tinfoil-sdk"], sdkinfo::NAME);
+        assert_eq!(headers["tinfoil-sdk-version"], sdkinfo::VERSION);
     }
     assert_eq!(fake.world(|world| world.listed.len()), 3);
     assert!(
