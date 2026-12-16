@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 
 use super::*;
 use crate::fetchers::AttestationRelay;
-use crate::internal::gateway::routes::select_at;
+use crate::internal::gateway::selection::select_at;
 use crate::internal::transport::ehbp::tests::{
     Key, PATIENCE, Reply, Seen, Server, evidence, key, mode, serve,
 };
@@ -110,10 +110,7 @@ fn client(server: &Server, hpke: &Key, catalog: Option<Catalog>) -> GatewayClien
             let catalog = Arc::new(catalog);
             Source::Catalog(Arc::new(move || Arc::clone(&catalog)))
         }
-        None => Source::Gateway {
-            select: select_at(gateway_url.clone()),
-            routes: Routes::default(),
-        },
+        None => Source::Gateway(select_at(gateway_url.clone())),
     };
     let config = Config {
         source,
@@ -194,24 +191,48 @@ async fn a_request_is_sealed_to_the_replica_that_the_gateway_selects() {
         }
     }
 
-    // The caller's replica serves its next request without the gateway's
-    // help, and another credential asks for its own.
-    client.execute(chat(&server)).await.unwrap();
-    assert_eq!(server.seen().len(), 3);
-    let mut other = chat(&server);
+    // The replica serves the later requests of its key without the
+    // gateway's help: a later turn of the conversation, whose hints differ
+    // in their size alone, under any credential.
+    let later = r#"{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"and then?"}]}"#;
+    let url = server.url("mount/v1/chat/completions");
+    let mut turn = json(url.as_str(), later);
+    turn.headers_mut()
+        .insert(AUTHORIZATION, HeaderValue::from_static("Bearer another"));
+    client.execute(turn).await.unwrap();
+    let seen = server.seen();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(seen[2].header("x-tinfoil-seal"), Some(ONE));
+    assert_eq!(
+        seen[2].header("x-tinfoil-cache-hints"),
+        Some(
+            HINTS
+                .replace("n=95", &format!("n={}", later.len()))
+                .as_str()
+        )
+    );
+
+    // A request with other hints asks for its own replica.
+    let other = r#"{"model":"test-model","messages":[{"role":"user","content":"another"}]}"#;
+    let mut other = json(url.as_str(), other);
     other
         .headers_mut()
-        .insert(AUTHORIZATION, HeaderValue::from_static("Bearer another"));
+        .insert(AUTHORIZATION, HeaderValue::from_static(CALLER));
     client.execute(other).await.unwrap();
     let seen = server.seen();
-    assert_eq!(seen.len(), 5);
-    assert_eq!(seen[3].header("authorization"), Some("Bearer another"));
+    assert_eq!(seen.len(), 5, "{seen:?}");
     assert!(
         seen[3]
             .target
             .starts_with("/mount/replica-attestation?nonce=")
     );
     assert_ne!(query(&seen[3].target, "nonce").unwrap(), nonce);
+    assert!(seen[3].header("x-tinfoil-cache-hints").is_some());
+    assert_eq!(
+        seen[3].header("x-tinfoil-cache-hints"),
+        seen[4].header("x-tinfoil-cache-hints")
+    );
+    assert_ne!(seen[3].header("x-tinfoil-cache-hints"), Some(HINTS));
 }
 
 /// The gateway's refusal to select a replica is its answer to the request:
@@ -409,7 +430,7 @@ async fn a_seal_redirect_fetches_the_named_replicas_document_through_the_gateway
     );
     assert_ne!(first.wire, second.wire, "under a fresh context");
 
-    // The prefix stays on the replica that the gateway moved it to.
+    // The request's key stays on the replica that the gateway moved it to.
     client.execute(chat(&server)).await.unwrap();
     let seen = server.seen();
     assert_eq!(seen.len(), 5);

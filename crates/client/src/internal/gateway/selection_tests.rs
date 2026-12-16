@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7,149 +8,6 @@ use super::*;
 use crate::error::ErrorKind;
 use crate::internal::fetch::lower_hex;
 use crate::internal::sdkinfo;
-
-fn replica(label: &str) -> ReplicaKey {
-    ReplicaKey {
-        label: label.to_owned(),
-        reference: "tinfoil-inference/m".to_owned(),
-        model: "m".to_owned(),
-    }
-}
-
-fn caller(authorization: &str) -> Caller {
-    Caller::new("m", Some(&HeaderValue::from_str(authorization).unwrap()))
-}
-
-#[test]
-fn a_caller_is_a_model_and_an_authorization_header() {
-    assert_eq!(caller("Bearer one"), caller("Bearer one"));
-    assert_ne!(caller("Bearer one"), caller("Bearer two"));
-    assert_ne!(caller("Bearer one"), Caller::new("m", None));
-    let other = Caller::new("other", Some(&HeaderValue::from_static("Bearer one")));
-    assert_ne!(caller("Bearer one"), other);
-    assert!(
-        !format!("{:?}", caller("Bearer hunter2")).contains("hunter2"),
-        "the table holds no credential"
-    );
-}
-
-#[test]
-fn the_routes_keep_a_bounded_number_of_callers_and_replicas() {
-    let routes = Routes::default();
-    let one = Caller::new("m", None);
-    for i in 0..=MAX_CALLER_REPLICAS {
-        routes.learn(&one, &replica(&"r".repeat(i + 1)));
-    }
-    routes.learn(&one, &replica("rr"));
-    let known = routes.of(&one);
-    assert_eq!(known.len(), MAX_CALLER_REPLICAS);
-    assert!(
-        !known.contains(&replica("r")),
-        "a full list gives up its oldest replica"
-    );
-    assert_eq!(
-        known.last(),
-        Some(&replica(&"r".repeat(MAX_CALLER_REPLICAS + 1)))
-    );
-
-    routes.forget(&one, &replica("rr"));
-    assert!(!routes.of(&one).contains(&replica("rr")));
-    let only = Caller::new("one", None);
-    routes.learn(&only, &replica("r"));
-    assert_eq!(routes.callers(), 2);
-    routes.forget(&only, &replica("r"));
-    assert_eq!(
-        routes.callers(),
-        1,
-        "a caller without a replica left takes no place in the table"
-    );
-
-    for i in 0..MAX_CALLERS {
-        routes.learn(&caller(&"k".repeat(i + 1)), &replica("r"));
-    }
-    assert_eq!(
-        routes.callers(),
-        MAX_CALLERS,
-        "a new caller takes the place of one other, not of all"
-    );
-    assert_eq!(routes.of(&caller(&"k".repeat(MAX_CALLERS))), [replica("r")]);
-}
-
-#[test]
-fn a_replica_that_is_given_up_is_forgotten_for_every_caller() {
-    let routes = Routes::default();
-    let (one, two, three) = (
-        caller("Bearer one"),
-        caller("Bearer two"),
-        caller("Bearer 3"),
-    );
-    routes.learn(&one, &replica("shared"));
-    routes.learn(&one, &replica("own"));
-    routes.learn(&two, &replica("shared"));
-    routes.learn(&three, &replica("other"));
-    routes.forget_everywhere(&replica("shared"));
-    assert_eq!(routes.of(&one), [replica("own")]);
-    assert!(routes.of(&two).is_empty());
-    assert_eq!(routes.of(&three), [replica("other")]);
-    assert_eq!(
-        routes.callers(),
-        2,
-        "a caller without a replica left takes no place in the table"
-    );
-    // Under another project the same label is another replica.
-    let other_project = ReplicaKey {
-        reference: "tinfoil-inference/other".to_owned(),
-        ..replica("own")
-    };
-    routes.forget_everywhere(&other_project);
-    assert_eq!(routes.of(&one), [replica("own")]);
-}
-
-#[test]
-fn replicas_are_tried_by_descending_rendezvous_score() {
-    // SHA-256("prefix" || 0x00 || label), first 8 bytes, big-endian.
-    let expected = |label: &str| {
-        let digest = Sha256::digest(format!("prefix\0{label}").as_bytes());
-        u64::from_be_bytes(digest[..8].try_into().unwrap())
-    };
-    let labels = ["a.example", "b.example", "c.example", "d.example"];
-    for label in labels {
-        assert_eq!(score(b"prefix", label), expected(label));
-    }
-    let mut by_score = labels.to_vec();
-    by_score.sort_by_key(|label| std::cmp::Reverse(expected(label)));
-    let ranked = rank(labels.to_vec(), |label| label, "prefix", None);
-    assert_eq!(ranked, by_score);
-    assert_ne!(
-        rank(labels.to_vec(), |label| label, "another prefix", None),
-        ranked,
-        "another prefix has another order"
-    );
-
-    // The replica that the prefix was redirected to goes first, and the
-    // others keep their order.
-    let last = by_score[3];
-    let moved = rank(labels.to_vec(), |label| label, "prefix", Some(last));
-    assert_eq!(moved, [last, by_score[0], by_score[1], by_score[2]]);
-    let absent = rank(labels.to_vec(), |label| label, "prefix", Some("z.example"));
-    assert_eq!(absent, by_score);
-}
-
-#[test]
-fn without_a_prefix_the_order_is_random() {
-    let labels: Vec<String> = (0..16).map(|i| format!("r{i}.example")).collect();
-    let orders: std::collections::HashSet<Vec<String>> = (0..16)
-        .map(|_| rank(labels.clone(), String::as_str, "", None))
-        .collect();
-    assert!(orders.len() > 1, "sixteen requests took one order");
-    for order in orders {
-        let mut sorted = order.clone();
-        sorted.sort();
-        let mut all = labels.clone();
-        all.sort();
-        assert_eq!(sorted, all);
-    }
-}
 
 #[test]
 fn the_selection_url_joins_under_the_gateways_path() {
@@ -236,7 +94,7 @@ fn selection(exclude: &[&str]) -> Selection {
     Selection {
         model: "m".to_owned(),
         authorization: Some(HeaderValue::from_static("Bearer key")),
-        prefix: Some(HeaderValue::from_static("prefix")),
+        hints: Some(HeaderValue::from_static("v=1; p=00; n=5")),
         nonce: crate::verifier::random_nonce().unwrap(),
         exclude: exclude.iter().map(|label| (*label).to_owned()).collect(),
     }
@@ -277,19 +135,19 @@ async fn a_selection_asks_the_gateway_and_reads_its_answer() {
     for line in [
         "x-tinfoil-model: m\r\n".to_owned(),
         "authorization: bearer key\r\n".to_owned(),
-        "x-tinfoil-cache-hints: prefix\r\n".to_owned(),
+        "x-tinfoil-cache-hints: v=1; p=00; n=5\r\n".to_owned(),
         format!("{}: {}\r\n", sdkinfo::SDK_NAME_HEADER, sdkinfo::NAME).to_ascii_lowercase(),
         format!("{}: {}\r\n", sdkinfo::SDK_VERSION_HEADER, sdkinfo::VERSION).to_ascii_lowercase(),
     ] {
         assert!(head.contains(&line), "{line:?} in {head}");
     }
 
-    // A caller without a credential or a prefix sends neither, and an
+    // A request without a credential or hints sends neither, and an
     // answer may name no project.
     let (url, seen, _) = gateway(answer("200 OK", &[("X-Tinfoil-Seal", label)], "d")).await;
     let plain = Selection {
         authorization: None,
-        prefix: None,
+        hints: None,
         ..selection(&[])
     };
     let nonce = lower_hex(&plain.nonce);

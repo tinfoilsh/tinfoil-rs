@@ -9,14 +9,13 @@
 //!
 //! | module | what it does |
 //! |---|---|
-//! | [`shape`] | the routing headers and the cache salt of a request |
+//! | [`shape`] | the routing headers and the cache members of a request |
 //! | [`hints`] | the cache hints of a request |
 //! | [`catalog`] | a model's entry, the model pins and what they resolve to |
-//! | [`routes`] | the replicas of each caller, their order, and the gateway's selection |
+//! | [`selection`] | the gateway's selection of a replica |
 //! | [`replica`] | one replica: its verification and its chain |
-//! | [`kept`] | the replicas that a client keeps, up to a bound |
+//! | [`kept`] | what a client keeps up to a bound: its replicas and its memory |
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,13 +38,14 @@ pub(crate) mod catalog;
 mod hints;
 mod kept;
 pub(crate) mod replica;
-pub(crate) mod routes;
+pub(crate) mod selection;
 mod shape;
 
 use catalog::{Catalog, Pins, ReplicaKey};
-use kept::{Kept, MAX_REPLICAS};
+use hints::SIZE_MEMBER;
+use kept::{Kept, MAX_REMEMBERED, MAX_REPLICAS};
 use replica::{EnclaveFor, Replica};
-use routes::{Caller, MAX_SELECTIONS, Routes, SEAL_HEADER, Select, Selection, Unselected, rank};
+use selection::{MAX_SELECTIONS, SEAL_HEADER, Select, Selection, Unselected};
 use shape::{CACHE_HINTS_HEADER, MODEL_HEADER, shape};
 
 #[cfg(test)]
@@ -56,23 +56,20 @@ mod tests;
 /// gateway names in place of the one that it was sealed to.
 pub(crate) const MAX_SEAL_REDIRECTS: usize = 3;
 
-/// How many cache prefixes the client remembers a redirect for.
-const MAX_REROUTED: usize = 1024;
-
 /// The ending of the path of a request for the model list.
 const MODELS_PATH: &str = "/models";
 
 /// A caller's catalog, read once for each request.
 pub(crate) type CatalogSource = Arc<dyn Fn() -> Arc<Catalog> + Send + Sync + 'static>;
 
-/// Where the replicas of a model come from.
+/// Where the replica of a request that the client remembers none for
+/// comes from.
 pub(crate) enum Source {
-    /// The caller's catalog: the replicas of every caller are the hosts of
-    /// the model's entry, and the gateway is never asked to select.
+    /// The caller's catalog: the first host of the model's entry that
+    /// verifies, and the gateway is never asked to select.
     Catalog(CatalogSource),
-    /// The gateway: it selects the replica of a caller that knows none,
-    /// and the client keeps the replicas that it names for each caller.
-    Gateway { select: Select, routes: Routes },
+    /// The gateway, which selects it.
+    Gateway(Select),
 }
 
 /// What a [`Gateway`] is made from.
@@ -99,16 +96,18 @@ pub(crate) struct Config<V: Evidence> {
 ///   response is returned unchanged. No replica is selected or verified
 ///   for it. A `GET` to such a path that carries a body is sealed to a
 ///   replica like any other request, so that no body is sent unsealed.
-/// - **Replicas.** A caller is a model together with the request's
-///   `Authorization` header. A request is sealed to the first replica of
-///   its caller, in the order of its cache prefix ([`rank`]), whose
-///   verification is valid or passes again; a replica of the gateway's
-///   that no longer verifies is forgotten for that caller. With no replica
-///   left, the gateway selects one ([`Select`]), and the client verifies
-///   the document that comes with the answer under the policy that the
-///   answer's project resolves to ([`Pins::resolve`]) before it seals
-///   anything to the replica. A replica that fails is excluded from the
-///   next selection, for [`MAX_SELECTIONS`] answers at most.
+/// - **Replicas.** The client remembers one replica for each
+///   [`MemoryKey`], for [`MAX_REMEMBERED`] of them at most, and seals a
+///   request to the replica of its key while that replica's verification
+///   is valid or passes again; an entry whose replica no longer verifies
+///   is forgotten. Without one, the gateway selects a replica
+///   ([`Select`]), and the client verifies the document that comes with
+///   the answer under the policy that the answer's project resolves to
+///   ([`Pins::resolve`]) before it seals anything to the replica or
+///   remembers it. A replica that fails is excluded from the next
+///   selection, for [`MAX_SELECTIONS`] answers at most. With a catalog,
+///   the hosts of the model's entry are tried in the entry's order
+///   instead.
 /// - **Refusals.** A `4xx` or a `5xx` with which the gateway answers the
 ///   selection for a request is its answer to that request
 ///   ([`Unselected::Refused`]): it is returned as the request's response,
@@ -121,18 +120,17 @@ pub(crate) struct Config<V: Evidence> {
 ///   [`SEAL_HEADER`] than the one that the body was sealed to is followed:
 ///   the named replica is verified under the request's policy, the same
 ///   body is sealed to it and sent to the same URL, and the replica is
-///   remembered for the request's prefix and added to the caller's
-///   replicas. A request follows [`MAX_SEAL_REDIRECTS`] of them. Any other
+///   remembered for the request's key in place of the one that the key
+///   had. A request follows [`MAX_SEAL_REDIRECTS`] of them. Any other
 ///   response passes through, and so does a redirect of a request whose
 ///   body is a stream, which cannot be sent again.
 /// - **Bound.** The client keeps the replicas that requests were routed
-///   to, whichever callers they belong to and whatever became of their
-///   verification, and [`MAX_REPLICAS`] of them at most ([`Kept`]). The
-///   one that was used least recently is given up for one more: for every
-///   caller, and with its verification and its connections, so that a
-///   later request for it verifies it again. A replica that failed
-///   verification is kept like any other, with its last attempt, and is
-///   never among a caller's replicas.
+///   to, whatever became of their verification, and [`MAX_REPLICAS`] of
+///   them at most ([`Kept`]). The one that was used least recently is
+///   given up for one more: with every entry that names it, and with its
+///   verification and its connections, so that a later request for it
+///   verifies it again. A replica that failed verification is kept like
+///   any other, with its last attempt, and is never remembered.
 ///
 /// The gateway is a handle: a clone shares the same state.
 pub(crate) struct Gateway<V: Evidence> {
@@ -151,10 +149,18 @@ struct Inner<V: Evidence> {
     config: Config<V>,
     /// Every replica that a request or a verification was routed to,
     /// verified or not, up to [`MAX_REPLICAS`].
-    replicas: Mutex<Kept<Replica<V>>>,
-    /// The replica that the gateway redirected each cache prefix to.
-    rerouted: Mutex<HashMap<String, String>>,
+    replicas: Mutex<Kept<ReplicaKey, Arc<Replica<V>>>>,
+    /// The replica that the requests of each key are sealed to, up to
+    /// [`MAX_REMEMBERED`].
+    memory: Mutex<Kept<MemoryKey, ReplicaKey>>,
 }
+
+/// What the client remembers a replica under: a request's model, and its
+/// cache hints without the size of its body, which grows with a
+/// conversation. A request without hints, and a verification that no
+/// request started, have the model alone. The credential is no part of
+/// it.
+type MemoryKey = (String, String);
 
 /// What a request, or a verification that no request started, needs a
 /// replica for.
@@ -162,11 +168,19 @@ struct Wanted {
     model: String,
     /// The request's `Authorization` header.
     authorization: Option<HeaderValue>,
-    /// The request's cache prefix, as the gateway is told it.
-    prefix: Option<HeaderValue>,
-    /// What orders the caller's replicas: the cache prefix of a request,
-    /// and the model of a verification that no request started.
-    order: String,
+    /// The request's cache hints.
+    hints: Option<HeaderValue>,
+}
+
+impl Wanted {
+    fn key(&self) -> MemoryKey {
+        let hints = text(self.hints.as_ref());
+        let tokens = match hints.split_once(SIZE_MEMBER) {
+            Some((tokens, _)) => tokens.to_owned(),
+            None => hints,
+        };
+        (self.model.clone(), tokens)
+    }
 }
 
 /// A replica that the client has tried to verify.
@@ -221,7 +235,7 @@ impl<V: Evidence> Gateway<V> {
             inner: Arc::new(Inner {
                 config,
                 replicas: Mutex::new(Kept::new(MAX_REPLICAS)),
-                rerouted: Mutex::new(HashMap::new()),
+                memory: Mutex::new(Kept::new(MAX_REMEMBERED)),
             }),
         }
     }
@@ -230,8 +244,10 @@ impl<V: Evidence> Gateway<V> {
     /// `model`, verifying only if needed; with `again`, of a verification
     /// that is made anew.
     ///
-    /// The model's replicas are tried in an order that is fixed for the
-    /// model. Without `again`, the first that has or obtains a valid
+    /// The model's replica is the one that the client remembers for the
+    /// model alone, and without one the gateway's selection; from a
+    /// catalog, the hosts of the model's entry are tried in the entry's
+    /// order. Without `again`, the first that has or obtains a valid
     /// verification is the result. With `again`, each is verified again,
     /// and the first that passes, or that fails but keeps a valid
     /// verification, which requests for the model still use, is the
@@ -240,18 +256,10 @@ impl<V: Evidence> Gateway<V> {
     /// failure is the result.
     pub(crate) async fn verify_model(&self, model: &str, again: bool) -> Result<Arc<V>, Error> {
         require_model(model)?;
-        // No request, so no caller's credential and no cache prefix.
-        let wanted = Wanted {
-            model: model.to_owned(),
-            authorization: None,
-            prefix: None,
-            order: model.to_owned(),
-        };
-        let caller = Caller::new(model, None);
         let mut failure = None;
         match &self.inner.config.source {
             Source::Catalog(source) => {
-                for key in self.inner.listed(source, &wanted)? {
+                for key in self.inner.listed(source, model)? {
                     let replica = self.inner.replica(key);
                     let verified = if again {
                         replica.reverify().await
@@ -267,11 +275,18 @@ impl<V: Evidence> Gateway<V> {
                     }
                 }
             }
-            Source::Gateway { routes, .. } => {
+            Source::Gateway(_) => {
+                // No request, so no credential and no cache hints.
+                let wanted = Wanted {
+                    model: model.to_owned(),
+                    authorization: None,
+                    hints: None,
+                };
+                let key = wanted.key();
                 for _ in 0..MAX_SELECTIONS {
                     let replica = self
                         .inner
-                        .candidate(&caller, &wanted)
+                        .candidate(&wanted, &key)
                         .await
                         .map_err(|unselected| unselected.into_error(model))?;
                     if !again {
@@ -283,7 +298,7 @@ impl<V: Evidence> Gateway<V> {
                             return Err(error);
                         }
                         Err(error) => {
-                            routes.forget(&caller, replica.key());
+                            locked(&self.inner.memory).forget(&key);
                             failure = Some(error);
                         }
                     }
@@ -352,114 +367,114 @@ fn no_replica(model: &str) -> Error {
 }
 
 impl<V: Evidence> Inner<V> {
-    /// The replica of `key`, for a request to use. It is made on first
-    /// use and kept from then on; the replica that is given up for a new
-    /// one, when the client keeps as many as it may, is forgotten for
-    /// every caller.
+    /// The replica of `key`, for a request to use, which counts as a use of
+    /// it. It is made on first use and kept from then on; the replica that
+    /// is given up for a new one, when the client keeps as many as it may,
+    /// goes with every entry that names it.
     fn replica(&self, key: ReplicaKey) -> Arc<Replica<V>> {
-        let (replica, given_up) = locked(&self.replicas).get_or_keep(&key, || {
-            Replica::new(
-                key.clone(),
-                Arc::clone(&self.config.enclave_for),
-                self.config.observer.clone(),
-                Arc::clone(&self.config.mode),
-                self.config.gateway_url.clone(),
-            )
-        });
-        if let Source::Gateway { routes, .. } = &self.config.source {
-            for (gone, _) in &given_up {
-                routes.forget_everywhere(gone);
-            }
+        let mut replicas = locked(&self.replicas);
+        if let Some(replica) = replicas.get(&key) {
+            return replica;
         }
-        // Dropped outside the lock, with their connections unless a
+        let replica = Arc::new(Replica::new(
+            key.clone(),
+            Arc::clone(&self.config.enclave_for),
+            self.config.observer.clone(),
+            Arc::clone(&self.config.mode),
+            self.config.gateway_url.clone(),
+        ));
+        let given_up = replicas.put(key, Arc::clone(&replica));
+        drop(replicas);
+        if !given_up.is_empty() {
+            let kept =
+                |remembered: &ReplicaKey| given_up.iter().all(|(gone, _)| gone != remembered);
+            locked(&self.memory).retain(kept);
+        }
+        // Dropped outside the locks, with their connections unless a
         // request still uses them.
         drop(given_up);
         replica
     }
 
-    /// The replica that the gateway redirected `prefix` to, if any.
-    fn rerouted(&self, prefix: &str) -> Option<String> {
-        locked(&self.rerouted).get(prefix).cloned()
+    /// Remembers `replica` for the requests of `key`, in place of the
+    /// replica that the key had.
+    fn remember(&self, key: &MemoryKey, replica: &ReplicaKey) {
+        locked(&self.memory).put(key.clone(), replica.clone());
     }
 
-    /// Remembers that the gateway redirected `prefix` to `label`.
-    fn remember(&self, prefix: &str, label: &str) {
-        if prefix.is_empty() {
-            return;
-        }
-        let mut rerouted = locked(&self.rerouted);
-        if rerouted.len() >= MAX_REROUTED {
-            rerouted.clear();
-        }
-        rerouted.insert(prefix.to_owned(), label.to_owned());
-    }
-
-    /// The replicas of the model that `wanted` names in the caller's
-    /// catalog, in the order of `wanted`. The catalog is read once, and
-    /// the model's project is resolved before any replica is used.
-    fn listed(&self, source: &CatalogSource, wanted: &Wanted) -> Result<Vec<ReplicaKey>, Error> {
+    /// The replicas of `model` in the caller's catalog, in the order of
+    /// the model's entry. The catalog is read once, and the model's
+    /// project is resolved before any replica is used.
+    fn listed(&self, source: &CatalogSource, model: &str) -> Result<Vec<ReplicaKey>, Error> {
         let catalog = source();
-        let entry = catalog.get(&wanted.model);
-        let reference = self.config.pins.resolve(&wanted.model, entry)?;
+        let entry = catalog.get(model);
+        let reference = self.config.pins.resolve(model, entry)?;
         let hosts = entry.map(|entry| entry.hosts.clone()).unwrap_or_default();
-        let first = self.rerouted(&wanted.order);
-        let ranked = rank(hosts, String::as_str, &wanted.order, first.as_deref());
-        Ok(ranked
+        Ok(hosts
             .into_iter()
             .map(|label| ReplicaKey {
                 label,
                 reference: reference.clone(),
-                model: wanted.model.clone(),
+                model: model.to_owned(),
             })
             .collect())
     }
 
-    /// A verified replica for `caller`. From a catalog it is the first of
-    /// the model's hosts, in the order of `wanted`, that verifies. From a
-    /// gateway it is the first that verifies of the replicas that the
-    /// gateway named for the caller, in the same order, and with none of
-    /// those the replica that the gateway selects.
+    /// A verified replica for the request of `wanted`, whose memory key is
+    /// `key`: the replica that the client remembers for the key, while it
+    /// verifies, and otherwise the replica that the gateway selects, or
+    /// from a catalog the first that verifies of the hosts of the model's
+    /// entry, in the entry's order. The client remembers it for the key
+    /// from then on.
     async fn candidate(
         &self,
-        caller: &Caller,
         wanted: &Wanted,
+        key: &MemoryKey,
     ) -> Result<Arc<Replica<V>>, Unselected> {
-        let (select, routes) = match &self.config.source {
+        let remembered = locked(&self.memory).get(key);
+        let select = match &self.config.source {
             Source::Catalog(source) => {
+                let listed = self.listed(source, &wanted.model)?;
+                // A remembered replica comes first, under the project that
+                // the entry resolves to now.
+                let reference = listed.first().map(|listed| &listed.reference);
+                let first = remembered.filter(|first| Some(&first.reference) == reference);
+                let others = listed
+                    .iter()
+                    .filter(|listed| Some(*listed) != first.as_ref());
                 let mut failure = None;
-                for key in self.listed(source, wanted)? {
-                    let replica = self.replica(key);
+                for replica in first.iter().chain(others) {
+                    let replica = self.replica(replica.clone());
                     match replica.ensure_verified().await {
-                        Ok(_) => return Ok(replica),
+                        Ok(_) => {
+                            self.remember(key, replica.key());
+                            return Ok(replica);
+                        }
                         Err(error) => failure = Some(error),
                     }
                 }
                 return Err(failure.unwrap_or_else(|| no_replica(&wanted.model)).into());
             }
-            Source::Gateway { select, routes } => (select, routes),
+            Source::Gateway(select) => select,
         };
-        let first = self.rerouted(&wanted.order);
-        let known = rank(
-            routes.of(caller),
-            |key| key.label.as_str(),
-            &wanted.order,
-            first.as_deref(),
-        );
-        for key in known {
-            let replica = self.replica(key);
+        if let Some(remembered) = remembered {
+            let replica = self.replica(remembered);
             if replica.ensure_verified().await.is_ok() {
                 return Ok(replica);
             }
-            routes.forget(caller, replica.key());
+            locked(&self.memory).forget(key);
         }
-        self.selected(select, routes, caller, wanted).await
+        let replica = self.selected(select, wanted).await?;
+        self.remember(key, replica.key());
+        Ok(replica)
     }
 
-    /// Asks the gateway to select a replica for `caller` and returns it
+    /// Asks the gateway to select a replica for the request of `wanted`
+    /// and returns it
     /// once its document, which comes with the answer, verifies under the
     /// policy that the answer's project resolves to. A replica that the
-    /// client holds a valid verification of, from another caller's
-    /// requests, is not verified again. A replica that fails is excluded
+    /// client holds a valid verification of, from the requests of another
+    /// key, is not verified again. A replica that fails is excluded
     /// from the next selection; after [`MAX_SELECTIONS`] answers the last
     /// failure is the result. An answer that names a
     /// label again under another project is another replica, which is
@@ -469,8 +484,6 @@ impl<V: Evidence> Inner<V> {
     async fn selected(
         &self,
         select: &Select,
-        routes: &Routes,
-        caller: &Caller,
         wanted: &Wanted,
     ) -> Result<Arc<Replica<V>>, Unselected> {
         let mut exclude = Vec::new();
@@ -481,7 +494,7 @@ impl<V: Evidence> Inner<V> {
             let selected = select(Selection {
                 model: wanted.model.clone(),
                 authorization: wanted.authorization.clone(),
-                prefix: wanted.prefix.clone(),
+                hints: wanted.hints.clone(),
                 nonce,
                 exclude: exclude.clone(),
             })
@@ -515,13 +528,12 @@ impl<V: Evidence> Inner<V> {
                 exclude.push(selected.label);
                 continue;
             }
-            routes.learn(caller, replica.key());
             return Ok(replica);
         }
         Err(failure.unwrap_or_else(|| no_replica(&wanted.model)).into())
     }
 
-    /// Shapes `request`, seals it to a replica of its caller, and follows
+    /// Shapes `request`, seals it to the replica of its key, and follows
     /// the gateway's seal redirects.
     async fn send(&self, request: Request) -> Result<Response, Failure> {
         // Each replica's transport makes the same check; making it here
@@ -533,7 +545,6 @@ impl<V: Evidence> Inner<V> {
         }
         let request = shape(request, self.config.secret.as_ref()).await?;
         let headers = request.headers();
-        let prefix = headers.get(CACHE_HINTS_HEADER).cloned();
         // The model selects the policy, so it is read exactly or not at
         // all.
         let model = match headers.get(MODEL_HEADER) {
@@ -546,11 +557,10 @@ impl<V: Evidence> Inner<V> {
         let wanted = Wanted {
             model,
             authorization: headers.get(AUTHORIZATION).cloned(),
-            order: text(prefix.as_ref()),
-            prefix,
+            hints: headers.get(CACHE_HINTS_HEADER).cloned(),
         };
-        let caller = Caller::new(&wanted.model, wanted.authorization.as_ref());
-        let mut replica = match self.candidate(&caller, &wanted).await {
+        let key = wanted.key();
+        let mut replica = match self.candidate(&wanted, &key).await {
             Ok(replica) => replica,
             Err(Unselected::Refused(answer)) => return refusal(*answer, request.url().clone()),
             Err(Unselected::Failed(error)) => return Err(error.into()),
@@ -595,10 +605,7 @@ impl<V: Evidence> Inner<V> {
                     "following the gateway's route to the replica {routed:?}"
                 ))
             })?;
-            self.remember(&wanted.order, &routed);
-            if let Source::Gateway { routes, .. } = &self.config.source {
-                routes.learn(&caller, next.key());
-            }
+            self.remember(&key, next.key());
             replica = next;
         }
     }

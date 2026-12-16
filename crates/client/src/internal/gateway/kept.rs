@@ -1,79 +1,81 @@
-//! The replicas that a client keeps verification state and connections
-//! for, whichever callers they belong to.
+//! What a client keeps up to a bound: the replicas that it holds
+//! verification state and connections for, and the replica that it
+//! remembers for each request.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-
-use crate::internal::gateway::catalog::ReplicaKey;
+use std::hash::Hash;
 
 /// How many replicas a client keeps.
 pub(crate) const MAX_REPLICAS: usize = 256;
 
-/// The replicas of a client, of the type `T`, by what they are verified
-/// as.
-///
-/// A replica is kept from the first request that is routed to it, whatever
-/// becomes of its verification: one that failed stays, with its last
-/// attempt, like one that passed. At most `capacity` replicas are kept:
-/// one more gives up the one that was used least recently, whose
-/// verification and connections go with it once no request uses it any
-/// longer.
-pub(crate) struct Kept<T> {
+/// How many requests a client remembers the replica of.
+pub(crate) const MAX_REMEMBERED: usize = 1024;
+
+/// Values of the type `V` by their keys, at most `capacity` of them: one
+/// more gives up the one that was used least recently.
+pub(crate) struct Kept<K, V> {
     capacity: usize,
-    /// Each replica, with the count of uses at its last use.
-    replicas: HashMap<ReplicaKey, (Arc<T>, u64)>,
+    /// Each value, with the count of uses at its last use.
+    entries: HashMap<K, (V, u64)>,
     /// Counts the uses, so that the least recent one can be told.
     uses: u64,
 }
 
-impl<T> Kept<T> {
+impl<K: Clone + Eq + Hash, V: Clone> Kept<K, V> {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            replicas: HashMap::new(),
+            entries: HashMap::new(),
             uses: 0,
         }
     }
 
-    /// The replica of `key`, for a request to use, which counts as a use
-    /// of it: the one that is kept, or else the one that `make` returns,
-    /// which is kept from now on. With it come the replicas that are given
-    /// up for a new one, for the caller to forget and to drop.
-    pub(crate) fn get_or_keep(
-        &mut self,
-        key: &ReplicaKey,
-        make: impl FnOnce() -> T,
-    ) -> (Arc<T>, Vec<(ReplicaKey, Arc<T>)>) {
+    /// The value that is kept for `key`, which counts as a use of it.
+    pub(crate) fn get(&mut self, key: &K) -> Option<V> {
         self.uses = self.uses.saturating_add(1);
-        if let Some((replica, used)) = self.replicas.get_mut(key) {
-            *used = self.uses;
-            return (Arc::clone(replica), Vec::new());
-        }
-        let replica = Arc::new(make());
-        self.replicas
-            .insert(key.clone(), (Arc::clone(&replica), self.uses));
+        let (value, used) = self.entries.get_mut(key)?;
+        *used = self.uses;
+        Some(value.clone())
+    }
+
+    /// Keeps `value` for `key`, in place of the value that the key had,
+    /// which counts as a use of the key. With it come the entries that are
+    /// given up for a new one, for the caller to forget and to drop.
+    pub(crate) fn put(&mut self, key: K, value: V) -> Vec<(K, V)> {
+        self.uses = self.uses.saturating_add(1);
+        self.entries.insert(key, (value, self.uses));
         let mut given_up = Vec::new();
-        while self.replicas.len() > self.capacity {
+        while self.entries.len() > self.capacity {
             let least_recent = self
-                .replicas
+                .entries
                 .iter()
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(key, _)| key.clone());
             let Some(least_recent) = least_recent else {
                 break;
             };
-            if let Some((replica, _)) = self.replicas.remove(&least_recent) {
-                given_up.push((least_recent, replica));
+            if let Some((value, _)) = self.entries.remove(&least_recent) {
+                given_up.push((least_recent, value));
             }
         }
-        (replica, given_up)
+        given_up
     }
 
-    /// The kept replicas, in no order. It counts as no use of them.
-    pub(crate) fn all(&self) -> Vec<Arc<T>> {
-        self.replicas
+    /// Gives up the entry of `key`.
+    pub(crate) fn forget(&mut self, key: &K) {
+        self.entries.remove(key);
+    }
+
+    /// Gives up every entry whose value `kept` refuses.
+    pub(crate) fn retain(&mut self, kept: impl Fn(&V) -> bool) {
+        self.entries.retain(|_, (value, _)| kept(value));
+    }
+
+    /// The kept values, in no order. It counts as no use of them.
+    pub(crate) fn all(&self) -> Vec<V> {
+        self.entries
             .values()
-            .map(|(replica, _)| Arc::clone(replica))
+            .map(|(value, _)| value.clone())
             .collect()
     }
 }
@@ -82,82 +84,62 @@ impl<T> Kept<T> {
 mod tests {
     use super::*;
 
-    fn key(label: &str) -> ReplicaKey {
-        ReplicaKey {
-            label: label.to_owned(),
-            reference: "tinfoil-inference/m".to_owned(),
-            model: "m".to_owned(),
-        }
+    /// Keeps `key`, and returns the keys that were given up for it.
+    fn keeping(kept: &mut Kept<&'static str, u32>, key: &'static str) -> Vec<&'static str> {
+        let given_up = kept.put(key, 0);
+        given_up.into_iter().map(|(key, _)| key).collect()
     }
 
-    /// Uses the replica named `label`, and returns the labels of the
-    /// replicas that were given up for it.
-    fn using(kept: &mut Kept<String>, label: &str) -> Vec<String> {
-        let (_, given_up) = kept.get_or_keep(&key(label), || label.to_owned());
-        given_up.into_iter().map(|(key, _)| key.label).collect()
-    }
-
-    fn labels(kept: &Kept<String>) -> Vec<String> {
-        let mut labels: Vec<String> = kept.all().iter().map(|r| String::clone(r)).collect();
-        labels.sort();
-        labels
+    fn keys(kept: &Kept<&'static str, u32>) -> Vec<&'static str> {
+        let mut keys: Vec<_> = kept.entries.keys().copied().collect();
+        keys.sort();
+        keys
     }
 
     #[test]
-    fn one_replica_more_than_the_bound_gives_up_the_least_recently_used() {
+    fn one_entry_more_than_the_bound_gives_up_the_least_recently_used() {
         let mut kept = Kept::new(3);
-        for label in ["a", "b", "c"] {
-            assert!(using(&mut kept, label).is_empty());
+        for key in ["a", "b", "c"] {
+            assert!(keeping(&mut kept, key).is_empty());
         }
         // A use of `a` makes `b` the least recent.
-        assert!(using(&mut kept, "a").is_empty());
-        assert_eq!(using(&mut kept, "d"), ["b"]);
-        assert_eq!(labels(&kept), ["a", "c", "d"]);
-        assert!(using(&mut kept, "c").is_empty());
-        assert_eq!(using(&mut kept, "e"), ["a"]);
-        assert_eq!(using(&mut kept, "f"), ["d"]);
-        assert_eq!(labels(&kept), ["c", "e", "f"]);
-
-        // A replica that was given up is made anew, in the place of the
-        // least recent one.
-        let mut made = false;
-        let (_, given_up) = kept.get_or_keep(&key("a"), || {
-            made = true;
-            "a".to_owned()
-        });
-        assert!(made);
-        assert_eq!(given_up.len(), 1);
-        assert_eq!(labels(&kept), ["a", "e", "f"]);
-        // Listing the replicas is no use of them.
-        assert_eq!(using(&mut kept, "g"), ["e"]);
+        assert_eq!(kept.get(&"a"), Some(0));
+        assert_eq!(keeping(&mut kept, "d"), ["b"]);
+        assert_eq!(keys(&kept), ["a", "c", "d"]);
+        // Keeping another value for a key is a use of it too.
+        assert!(kept.put("c", 7).is_empty());
+        assert_eq!(keeping(&mut kept, "e"), ["a"]);
+        assert_eq!(keeping(&mut kept, "f"), ["d"]);
+        assert_eq!(keys(&kept), ["c", "e", "f"]);
+        assert_eq!(kept.get(&"c"), Some(7));
+        assert_eq!(kept.get(&"a"), None, "an entry that was given up is gone");
+        // Listing the values is no use of them.
+        assert_eq!(kept.all().len(), 3);
+        assert_eq!(keeping(&mut kept, "g"), ["e"]);
     }
 
     #[test]
-    fn a_replica_is_one_and_the_same_for_every_request() {
-        let mut kept: Kept<String> = Kept::new(3);
-        let (first, _) = kept.get_or_keep(&key("a"), || "a".to_owned());
-        let (second, _) = kept.get_or_keep(&key("a"), || unreachable!("it is kept"));
-        assert!(Arc::ptr_eq(&first, &second));
-        // Under another project or model it is another replica.
-        let other = ReplicaKey {
-            reference: "tinfoil-inference/other".to_owned(),
-            ..key("a")
-        };
-        let (third, _) = kept.get_or_keep(&other, || "a under another project".to_owned());
-        assert!(!Arc::ptr_eq(&first, &third));
-        assert_eq!(kept.all().len(), 2);
-    }
-
-    #[test]
-    fn the_replicas_never_exceed_the_bound() {
+    fn the_entries_never_exceed_the_bound() {
         let mut kept = Kept::new(4);
         for i in 0..1000 {
-            using(&mut kept, &format!("replica-{i}"));
+            kept.put(i, i);
             assert!(kept.all().len() <= 4);
         }
-        assert_eq!(
-            labels(&kept),
-            ["replica-996", "replica-997", "replica-998", "replica-999"]
-        );
+        let mut left = kept.all();
+        left.sort();
+        assert_eq!(left, [996, 997, 998, 999]);
+    }
+
+    #[test]
+    fn an_entry_is_given_up_by_its_key_or_by_its_value() {
+        let mut kept = Kept::new(8);
+        for (key, value) in [("a", 1), ("b", 2), ("c", 1), ("d", 3)] {
+            kept.put(key, value);
+        }
+        kept.retain(|value| *value != 1);
+        assert_eq!(keys(&kept), ["b", "d"]);
+        kept.forget(&"b");
+        kept.forget(&"absent");
+        assert_eq!(keys(&kept), ["d"]);
     }
 }

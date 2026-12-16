@@ -12,7 +12,7 @@ use crate::fetchers::{self, AttestationRelay};
 use crate::internal::enclave::{self, Enclave};
 use crate::internal::gateway::catalog::{self, Catalog, Pins};
 use crate::internal::gateway::replica::EnclaveFor;
-use crate::internal::gateway::routes::{Routes, select_at};
+use crate::internal::gateway::selection::select_at;
 use crate::internal::gateway::{CatalogSource, Config, GatewayClient, Source, plain_carrier};
 use crate::internal::transport::base_url;
 use crate::internal::transport::ehbp::EhbpMode;
@@ -466,10 +466,7 @@ impl GatewayHttpClientBuilder {
         });
         let source = match self.catalog {
             Some(source) => Source::Catalog(source),
-            None => Source::Gateway {
-                select: select_at(gateway_url.clone()),
-                routes: Routes::default(),
-            },
+            None => Source::Gateway(select_at(gateway_url.clone())),
         };
         let plain = plain_carrier(&gateway_url)?;
         let mode = Arc::new(EhbpMode::new()?);

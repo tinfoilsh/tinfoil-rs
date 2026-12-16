@@ -1,18 +1,12 @@
-//! What a client knows of a gateway that selects replicas: for each caller,
-//! the replicas that the gateway named and that verified, the order in
-//! which a request tries them, and the request that asks the gateway to
-//! select one.
+//! The request that asks a gateway to select a replica, and its answer.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{StatusCode, Url};
-use sha2::{Digest, Sha256};
 
 use crate::error::Error;
-use crate::internal::gateway::catalog::{CatalogEntry, ReplicaKey};
-use crate::internal::gateway::locked;
+use crate::internal::gateway::catalog::CatalogEntry;
 use crate::internal::gateway::shape::{CACHE_HINTS_HEADER, MODEL_HEADER};
 use crate::internal::router::selection_url;
 use crate::internal::transport::base_url::authority_url;
@@ -32,143 +26,9 @@ const PROJECT_HEADER: HeaderName = HeaderName::from_static("x-tinfoil-project");
 /// whose path ends in `/`.
 const REPLICA_ATTESTATION_PATH: &str = "replica-attestation";
 
-/// How many callers' replicas a client keeps, and how many replicas of
-/// each.
-pub(crate) const MAX_CALLERS: usize = 1024;
-pub(crate) const MAX_CALLER_REPLICAS: usize = 64;
-
 /// How many replicas one request asks the gateway for while each one
 /// fails verification.
 pub(crate) const MAX_SELECTIONS: usize = 3;
-
-/// The size of a rendezvous score: the leading bytes of a SHA-256.
-const SCORE_BYTES: usize = 8;
-
-/// Who a gateway selects replicas for: the requests for one model under
-/// one `Authorization` header, since a gateway may serve two credentials
-/// from different replicas. The header is kept as its SHA-256, so that the
-/// table holds no credential.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Caller {
-    model: String,
-    authorization: Option<[u8; 32]>,
-}
-
-impl Caller {
-    /// The caller of a request for `model` with the `Authorization` header
-    /// `authorization`.
-    pub(crate) fn new(model: &str, authorization: Option<&HeaderValue>) -> Self {
-        Self {
-            model: model.to_owned(),
-            authorization: authorization.map(|value| Sha256::digest(value.as_bytes()).into()),
-        }
-    }
-}
-
-/// The replicas that the gateway named for each caller and that verified.
-#[derive(Default)]
-pub(crate) struct Routes {
-    known: Mutex<HashMap<Caller, Vec<ReplicaKey>>>,
-}
-
-impl Routes {
-    /// The replicas known for `caller`, oldest first.
-    pub(crate) fn of(&self, caller: &Caller) -> Vec<ReplicaKey> {
-        locked(&self.known).get(caller).cloned().unwrap_or_default()
-    }
-
-    /// Adds `replica` to the replicas known for `caller`. A full table
-    /// gives up one other caller's replicas, and a caller's full list its
-    /// oldest.
-    pub(crate) fn learn(&self, caller: &Caller, replica: &ReplicaKey) {
-        let mut known = locked(&self.known);
-        if !known.contains_key(caller) && known.len() >= MAX_CALLERS {
-            let other = known.keys().next().cloned();
-            if let Some(other) = other {
-                known.remove(&other);
-            }
-        }
-        let replicas = known.entry(caller.clone()).or_default();
-        if replicas.contains(replica) {
-            return;
-        }
-        if replicas.len() >= MAX_CALLER_REPLICAS {
-            replicas.remove(0);
-        }
-        replicas.push(replica.clone());
-    }
-
-    /// Drops `replica` from the replicas known for `caller`.
-    pub(crate) fn forget(&self, caller: &Caller, replica: &ReplicaKey) {
-        let mut known = locked(&self.known);
-        let Some(replicas) = known.get_mut(caller) else {
-            return;
-        };
-        replicas.retain(|known| known != replica);
-        if replicas.is_empty() {
-            known.remove(caller);
-        }
-    }
-
-    /// Drops `replica` from the replicas known for every caller, as for a
-    /// replica that the client gave up.
-    pub(crate) fn forget_everywhere(&self, replica: &ReplicaKey) {
-        locked(&self.known).retain(|_, replicas| {
-            replicas.retain(|known| known != replica);
-            !replicas.is_empty()
-        });
-    }
-
-    /// How many callers the table holds.
-    #[cfg(test)]
-    pub(crate) fn callers(&self) -> usize {
-        locked(&self.known).len()
-    }
-}
-
-/// The rendezvous score of `label` for `prefix`: the first 8 bytes of
-/// `SHA-256(prefix || 0x00 || label)` as a big-endian integer.
-fn score(prefix: &[u8], label: &str) -> u64 {
-    let mut hash = Sha256::new();
-    hash.update(prefix);
-    hash.update([0u8]);
-    hash.update(label.as_bytes());
-    let digest = hash.finalize();
-    let mut leading = [0u8; SCORE_BYTES];
-    for (byte, digested) in leading.iter_mut().zip(digest.iter()) {
-        *byte = *digested;
-    }
-    u64::from_be_bytes(leading)
-}
-
-/// `replicas` in the order in which a request with the cache prefix
-/// `prefix` tries them: by descending rendezvous score, with the replica
-/// labeled `first` in front when it is among them. Without a prefix the
-/// order is random: that of the scores under a random prefix.
-pub(crate) fn rank<T>(
-    mut replicas: Vec<T>,
-    label: impl Fn(&T) -> &str,
-    prefix: &str,
-    first: Option<&str>,
-) -> Vec<T> {
-    let random;
-    let prefix = if prefix.is_empty() {
-        // Without random bytes the order is a fixed one, which is an order
-        // all the same.
-        random = getrandom::u64().unwrap_or_default().to_be_bytes();
-        random.as_slice()
-    } else {
-        prefix.as_bytes()
-    };
-    replicas.sort_by_cached_key(|replica| std::cmp::Reverse(score(prefix, label(replica))));
-    if let Some(first) = first
-        && let Some(position) = replicas.iter().position(|replica| label(replica) == first)
-    {
-        let replica = replicas.remove(position);
-        replicas.insert(0, replica);
-    }
-    replicas
-}
 
 /// What a client asks a gateway to select a replica for.
 pub(crate) struct Selection {
@@ -176,8 +36,8 @@ pub(crate) struct Selection {
     /// The request's `Authorization` header: the gateway selects among the
     /// replicas that serve the credential's owner.
     pub(crate) authorization: Option<HeaderValue>,
-    /// The request's cache prefix.
-    pub(crate) prefix: Option<HeaderValue>,
+    /// The request's cache hints.
+    pub(crate) hints: Option<HeaderValue>,
     /// The challenge that the replica's document must answer.
     pub(crate) nonce: [u8; NONCE_SIZE],
     /// The labels of the replicas that failed verification for this
@@ -253,7 +113,7 @@ fn selection_request_url(gateway_url: &Url, nonce: &[u8; NONCE_SIZE], exclude: &
 }
 
 /// Asks the gateway at `gateway_url` to select a replica, as it routes a
-/// request with the selection's model, credential and prefix, and returns
+/// request with the selection's model, credential and hints, and returns
 /// its answer: the replica's attestation document as the body, its label
 /// in [`SEAL_HEADER`], and the model's project in [`PROJECT_HEADER`].
 ///
@@ -273,8 +133,8 @@ async fn select(gateway_url: &Url, selection: Selection) -> Result<Selected, Uns
     if let Some(authorization) = selection.authorization {
         request.insert(AUTHORIZATION, authorization);
     }
-    if let Some(prefix) = selection.prefix {
-        request.insert(CACHE_HINTS_HEADER, prefix);
+    if let Some(hints) = selection.hints {
+        request.insert(CACHE_HINTS_HEADER, hints);
     }
     let client = fetch::credentialed_client_for(&url)?;
     let answer = fetch::get_bounded_sending(
@@ -335,5 +195,5 @@ fn selected_label(answer: &HeaderMap) -> Result<String, Error> {
 }
 
 #[cfg(test)]
-#[path = "routes_tests.rs"]
+#[path = "selection_tests.rs"]
 mod tests;
