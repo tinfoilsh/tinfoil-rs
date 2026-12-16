@@ -111,6 +111,20 @@ pub(crate) fn relay_client_for(url: &Url) -> Result<Client, Error> {
         .map_err(|error| Error::wrap(ErrorKind::Configuration, error))
 }
 
+/// The client of [`relay_client_for`] for a fetch that carries the caller's
+/// credential, such as a gateway's replica attestation: it follows no
+/// redirect, so that the credential stays on the origin of `url`. A
+/// redirect is then the final response, whose status fails the fetch.
+pub(crate) fn credentialed_client_for(url: &Url) -> Result<Client, Error> {
+    let builder = tls_builder()?
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .https_only(url.scheme() == "https");
+    route(builder, never_proxied(url), None)
+        .build()
+        .map_err(|error| Error::wrap(ErrorKind::Configuration, error))
+}
+
 /// A `reqwest` client for material that is not attested yet: documents,
 /// and candidate routers with their documents.
 ///
@@ -305,17 +319,52 @@ pub(crate) async fn get_bounded_with_headers(
     timeout: Duration,
     what: &'static str,
 ) -> Result<(Vec<u8>, HeaderMap), Error> {
+    let answer = get_bounded_sending(
+        client,
+        url,
+        HeaderMap::new(),
+        |_| false,
+        limit,
+        timeout,
+        what,
+    )
+    .await?;
+    Ok((answer.body, answer.headers))
+}
+
+/// The final response of a fetch.
+#[derive(Debug)]
+pub(crate) struct Answer {
+    pub(crate) status: reqwest::StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Vec<u8>,
+}
+
+/// [`get_bounded_with_headers`], with `request` among the request's
+/// headers. A final status above 299 that `answers` holds for is no error:
+/// the response is returned like any other, its body within the same
+/// bounds.
+pub(crate) async fn get_bounded_sending(
+    client: &Client,
+    url: Url,
+    request: HeaderMap,
+    answers: fn(reqwest::StatusCode) -> bool,
+    limit: usize,
+    timeout: Duration,
+    what: &'static str,
+) -> Result<Answer, Error> {
     let host = url.host_str().unwrap_or_default().to_owned();
     let fetch = async {
         let mut response = client
             .get(url)
+            .headers(request)
             .header(sdkinfo::SDK_NAME_HEADER, sdkinfo::NAME)
             .header(sdkinfo::SDK_VERSION_HEADER, sdkinfo::VERSION)
             .send()
             .await
             .map_err(from_reqwest)?;
         let status = response.status();
-        if status.as_u16() > 299 {
+        if status.as_u16() > 299 && !answers(status) {
             return Err(Error::network(format!(
                 "fetching the {what} from {host}: HTTP {status}"
             )));
@@ -336,7 +385,11 @@ pub(crate) async fn get_bounded_with_headers(
             }
             body.extend_from_slice(&chunk);
         }
-        Ok((body, headers))
+        Ok(Answer {
+            status,
+            headers,
+            body,
+        })
     };
     match tokio::time::timeout(timeout, fetch).await {
         Ok(result) => result,

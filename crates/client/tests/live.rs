@@ -1,12 +1,12 @@
-//! Tests against Tinfoil's production router. They use the network, so
-//! they are ignored unless asked for:
+//! Tests against Tinfoil's production router and gateway. They use the
+//! network, so they are ignored unless asked for:
 //!
 //! ```sh
 //! TINFOIL_API_KEY=... cargo test -p tinfoil --test live -- --ignored
 //! ```
 //!
-//! The tests that call the inference API need `TINFOIL_API_KEY`; the one
-//! that only verifies the router does not.
+//! The tests that call the inference API need `TINFOIL_API_KEY`; the ones
+//! that only verify the router or a gateway replica do not.
 
 use std::time::Duration;
 
@@ -118,6 +118,58 @@ async fn the_router_endpoint_names_a_router_whose_document_answers_the_nonce() {
     assert_eq!(client.enclave(), named[0]);
     let report = client.last_verification_attempt().unwrap();
     assert_eq!(report.metadata().host.as_deref(), Some(client.enclave()));
+}
+
+/// The gateway may not select replicas itself yet, so the client is given
+/// the gateway's catalog, and selects among the replicas that it lists.
+#[tokio::test]
+#[ignore = "uses the network"]
+async fn a_replica_of_a_gateway_model_is_verified_through_the_gateway() {
+    use std::sync::Arc;
+
+    use tinfoil::{GatewayHttpClient, fetch_catalog};
+
+    let gateway = GatewayHttpClient::builder().build().unwrap();
+    let fetched = tokio::time::timeout(TIMEOUT, fetch_catalog(gateway.base_url().as_str()))
+        .await
+        .unwrap()
+        .unwrap();
+    // The model with the most replicas, and of those the first by name.
+    let (model, entry) = fetched
+        .iter()
+        .max_by_key(|(model, entry)| (entry.hosts.len(), std::cmp::Reverse(model.as_str())))
+        .expect("the gateway's catalog lists a model");
+    let (model, project) = (model.clone(), entry.project.clone().unwrap());
+    let hosts = entry.hosts.clone();
+
+    let catalog = Arc::new(fetched);
+    let client = GatewayHttpClient::builder()
+        .catalog(move || Arc::clone(&catalog))
+        .user_cache_secret(CACHE_SECRET)
+        .timeout(TIMEOUT)
+        .build()
+        .unwrap();
+    assert!(client.replicas().is_empty());
+    let report = client.ensure_verified(&model).await.unwrap();
+    let verified = report.verified_facts().unwrap();
+    assert!(verified.hpke_public_key().is_some());
+    assert!(verified.freshness_expires_at().is_some());
+
+    let replicas = client.replicas();
+    let current: Vec<_> = replicas
+        .iter()
+        .filter(|replica| replica.current.is_some())
+        .collect();
+    assert_eq!(current.len(), 1, "{replicas:?}");
+    assert_eq!(current[0].current.as_ref(), Some(&report));
+    assert_eq!(current[0].reference, project);
+    assert_eq!(current[0].pinned_model, model);
+    assert!(hosts.contains(&current[0].host), "{}", current[0].host);
+    assert_eq!(report.metadata().host.as_ref(), Some(&current[0].host));
+
+    // Another origin is refused before anything is sent.
+    let refused = client.get("https://example.com/").send().await.unwrap_err();
+    assert_eq!(refused.kind(), tinfoil::ErrorKind::Configuration);
 }
 
 /// The tests of the OpenAI clients.

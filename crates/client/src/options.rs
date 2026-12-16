@@ -123,7 +123,7 @@ impl Secret {
         Self(value.into())
     }
 
-    /// The secret itself, for the one place that sends it.
+    /// The secret itself, for what is derived from it.
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }

@@ -524,10 +524,12 @@ version and key exchange gives the details.
   processes or machines, store it in your application and pass it with
   `user_cache_secret(..)`; an existing `~/.tinfoil/user_cache_secret` can be
   read by the application and passed in the same way.
-- The secret is added to the JSON body of `POST` requests to
-  `…/chat/completions`, `…/completions` and `…/responses`, also for requests
-  that you send through the router HTTP client. A non-empty `user_cache_secret` in
-  the body still wins.
+- The secret itself is not sent: the JSON body of `POST` requests to
+  `…/chat/completions`, `…/completions` and `…/responses` carries a
+  `user_cache_secret` and a `cache_salt` that the client derives from it,
+  also for requests that you send through the router HTTP client. A
+  non-empty `user_cache_secret` in the body still wins: the values are
+  derived from it.
 
 ### `chat_relaxed` and the SSE parser
 

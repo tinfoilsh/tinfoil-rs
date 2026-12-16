@@ -211,12 +211,14 @@ impl RouterHttpClientBuilder {
         self
     }
 
-    /// The default prompt-cache scope for the client's requests: the
-    /// client adds it as `user_cache_secret` to the JSON body of chat
-    /// completion, completion and response requests. A non-empty
+    /// The default prompt-cache scope for the client's requests. The
+    /// secret is never sent: in the JSON body of chat completion,
+    /// completion and response requests, the client sets
+    /// `user_cache_secret` and `cache_salt` to values that it derives
+    /// from the secret, in place of any that the body carries. A non-empty
     /// `user_cache_secret` string that a request's body already carries
-    /// wins over it. Use an opaque random value, not a user ID or an API
-    /// key.
+    /// wins over the option: the values are derived from it. Use an opaque
+    /// random value, not a user ID or an API key.
     ///
     /// Unset, the client uses a random secret that is generated in memory
     /// once per process and that every router client in the process

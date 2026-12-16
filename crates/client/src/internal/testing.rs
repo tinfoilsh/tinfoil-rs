@@ -12,7 +12,23 @@ use tokio::sync::Notify;
 use crate::error::Error;
 use crate::internal::Clock;
 use crate::internal::enclave::{Evidence, HpkeKey, Source};
+use crate::internal::transport::cachesecret;
 use crate::verifier::KEY_X25519_HPKE_V1_FORMAT;
+
+/// The two cache members as a body carries them, behind its other
+/// members, for the root secret `root`.
+pub(crate) fn cache_members(root: &str) -> String {
+    let scoped = String::from_utf8(cachesecret::scoped(&[], root).unwrap()).unwrap();
+    scoped[1..scoped.len() - 1].to_owned()
+}
+
+/// The `user_cache_secret` that a body carries for the root secret `root`.
+#[cfg(feature = "openai")]
+pub(crate) fn sent_secret(root: &str) -> String {
+    let scoped = cachesecret::scoped(&[], root).unwrap();
+    let scoped: serde_json::Value = serde_json::from_slice(&scoped).unwrap();
+    scoped[cachesecret::FIELD].as_str().unwrap().to_owned()
+}
 
 /// Evidence with the three facts that the transports read.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -7,8 +7,8 @@
 //!
 //! 1. [`origin`]: refuses a request to any origin other than the enclave's
 //!    or the proxy URL's;
-//! 2. [`cachesecret`]: adds the user cache secret to the bodies that carry
-//!    it, above the sealing layer, so that the field is sealed with the
+//! 2. [`cachesecret`]: sets the cache members of the bodies that carry
+//!    them, above the sealing layer, so that they are sealed with the
 //!    rest of the body or sent over the pinned connection;
 //! 3. [`replay`]: sends a request once more after a key rejection;
 //! 4. [`header`]: names the enclave to a proxy;

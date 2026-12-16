@@ -7,6 +7,7 @@
 //! | [`enclave`] | one enclave and its policy: fetch, verify, key checks, the caller's veto, the retry |
 //! | [`transport`] | the current verification and the transport bound to its keys, and the layers of the request chain |
 //! | [`router`] | discovers Tinfoil's router |
+//! | [`gateway`] | seals each request to a verified replica that a gateway selects |
 //! | [`cachesecret`] | resolves and stores the user cache secret |
 //! | [`attested`] | what the enclave and router clients share |
 //! | [`body`] | the guard on a response body: its deadline and its errors |
@@ -26,6 +27,7 @@ pub(crate) mod body;
 pub(crate) mod cachesecret;
 pub(crate) mod enclave;
 pub(crate) mod fetch;
+pub(crate) mod gateway;
 pub(crate) mod router;
 pub(crate) mod sdkinfo;
 #[cfg(test)]

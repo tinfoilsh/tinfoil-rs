@@ -21,8 +21,6 @@ default = ["openai"]
 openai = [
     "dep:async-openai",
     "dep:async-stream",
-    "dep:base64",
-    "dep:bytes",
     "dep:futures-core",
     "dep:tower-service",
 ]
@@ -131,14 +129,19 @@ getrandom = { version = "0.3", features = ["std"] }
 serde = "1"
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = "0.10"
+# The cache salt that a gateway client derives, in base64url.
+base64 = "0.22"
+# A request body that is held in memory.
+bytes = "1"
+# Reads the `model` field of a multipart upload, which a gateway client
+# names to the gateway in a header.
+multer = "3.1"
 
 # OpenAI (feature `openai`). `default-features = false` keeps async-openai
 # from enabling reqwest's `rustls` feature; `middleware` is the hook that the
 # attested HTTP client is installed through.
 async-openai = { version = "0.42.2", default-features = false, features = ["chat-completion", "embedding", "audio", "responses", "middleware"], optional = true }
 async-stream = { version = "0.3", optional = true }
-base64 = { version = "0.22", optional = true }
-bytes = { version = "1", optional = true }
 futures-core = { version = "0.3", optional = true }
 # The trait of the service that is installed under async-openai.
 tower-service = { version = "0.3", optional = true }

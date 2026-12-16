@@ -10,7 +10,8 @@ use crate::internal::transport::base_url::{enclave_origin, origin_of};
 use crate::internal::transport::{Failure, RoundTrip};
 
 /// The origins that a client's requests may go to: `https://<enclave_host>`
-/// and the base URL's. Either may be absent. [`AllowedOrigins::guard`]
+/// and the base URL's. Either may be absent; a gateway client has no
+/// enclave host, and its base URL is the gateway's. [`AllowedOrigins::guard`]
 /// puts a layer behind them that refuses a request to any other origin.
 ///
 /// The guard is the outermost layer: a refused request is a configuration
@@ -43,14 +44,17 @@ pub(crate) fn allowed_origins(
     }
     Ok(AllowedOrigins {
         allowed,
-        enclave: enclave_host.unwrap_or_default().to_owned(),
+        bound_to: match enclave_host {
+            Some(host) => format!("the enclave {host:?}"),
+            None => "its gateway".to_owned(),
+        },
     })
 }
 
 /// The origins of [`allowed_origins`].
 pub(crate) struct AllowedOrigins {
     allowed: Vec<String>,
-    enclave: String,
+    bound_to: String,
 }
 
 impl AllowedOrigins {
@@ -58,7 +62,7 @@ impl AllowedOrigins {
     pub(crate) fn guard(self, next: Arc<dyn RoundTrip>) -> Arc<dyn RoundTrip> {
         Arc::new(OriginGuard {
             allowed: self.allowed,
-            enclave: self.enclave,
+            bound_to: self.bound_to,
             next,
         })
     }
@@ -67,8 +71,8 @@ impl AllowedOrigins {
 /// The guard of [`AllowedOrigins::guard`].
 struct OriginGuard {
     allowed: Vec<String>,
-    /// The enclave's host, for the refusal's message.
-    enclave: String,
+    /// What the client is bound to, for the refusal's message.
+    bound_to: String,
     next: Arc<dyn RoundTrip>,
 }
 
@@ -80,16 +84,16 @@ impl OriginGuard {
         let Ok(origin) = origin_of(url) else {
             return Err(Error::configuration(format!(
                 "refusing to send a request that is neither http nor https: the client is \
-                 bound to the enclave {:?}",
-                self.enclave
+                 bound to {}",
+                self.bound_to
             )));
         };
         if self.allowed.contains(&origin) {
             return Ok(());
         }
         Err(Error::configuration(format!(
-            "refusing to send a request to {origin:?}: the client is bound to the enclave {:?}",
-            self.enclave
+            "refusing to send a request to {origin:?}: the client is bound to {}",
+            self.bound_to
         )))
     }
 }

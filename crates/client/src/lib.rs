@@ -15,8 +15,10 @@
 //! |---|---|
 //! | Tinfoil's router, discovered (recommended) | [`RouterHttpClient`] |
 //! | an enclave that the caller names | [`EnclaveHttpClient`] |
+//! | Tinfoil's gateway, which selects a replica of each request's model (experimental) | [`GatewayHttpClient`] |
 //!
-//! The OpenAI client, `OpenAIClient`, is a layer over either HTTP client:
+//! The OpenAI client, `OpenAIClient`, is a layer over either of the first
+//! two HTTP clients:
 //! `OpenAIClient::new(http, options, config)` builds one without further
 //! network I/O, and `Client::connect(config)` (the same type) is the
 //! one-line drop-in over a router. It needs the `openai` feature, which is
@@ -111,12 +113,9 @@
 //!   the request is not sent again.
 //! - **A request without a cache secret uses the prompt-cache namespace
 //!   that all such requests share.** An enclave client never adds a
-//!   secret. A router client adds none to a request that is not a `POST`
+//!   secret. A router client sets none in a request that is not a `POST`
 //!   with a body to a path ending in `/chat/completions`, `/completions`
-//!   or `/responses`; to a body that is not a single JSON object; or to a
-//!   body in which `user_cache_secret` appears more than once or with a
-//!   value that is not a string. A non-empty `user_cache_secret` string in
-//!   the body is kept.
+//!   or `/responses`, or in a body that is not a single JSON object.
 //! - **The router source is not trusted to make a router pass.**
 //!   [`RouterHttpClient`] takes each candidate router, together with its
 //!   attestation document, from Tinfoil's router endpoint over ordinary
@@ -177,6 +176,7 @@ mod attested_client;
 mod enclave_client;
 mod error;
 mod fetchers;
+mod gateway_client;
 mod internal;
 #[cfg(feature = "openai")]
 mod openai;
@@ -215,6 +215,10 @@ pub use fetchers::{
     AttestationFetcher, AttestationRelay, FetchFuture, RouterAttestation, RouterAttestationFetcher,
     RouterAttestationRelay,
 };
+pub use gateway_client::{
+    GatewayHttpClient, GatewayHttpClientBuilder, ModelPin, ReplicaVerification, fetch_catalog,
+};
+pub use internal::gateway::catalog::{Catalog, CatalogEntry};
 #[cfg(feature = "openai")]
 pub use openai::relaxed::{
     RelaxedChat, RelaxedChatRequestBuilder, RelaxedResponse, RelaxedStream, RelaxedStreamChunk,

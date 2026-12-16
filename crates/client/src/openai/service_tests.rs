@@ -24,7 +24,7 @@ use crate::error::{Error, ErrorKind};
 use crate::internal::BoxFuture;
 use crate::internal::attested::{AttestedClient, Settings};
 use crate::internal::enclave::Enclave;
-use crate::internal::testing::{Record, Script, Step, record, tokio_clock};
+use crate::internal::testing::{Record, Script, Step, record, sent_secret, tokio_clock};
 use crate::internal::transport::{Failure, Mode, RoundTrip, Transport};
 use crate::openai::relaxed::RelaxedChat;
 use crate::openai::retry::Waits;
@@ -350,7 +350,7 @@ async fn a_call_goes_to_the_attested_api_base_with_the_callers_credentials() {
         // The request passed the client's layers: it carries the secret.
         let body: serde_json::Value =
             serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
-        assert_eq!(body["user_cache_secret"], "scope");
+        assert_eq!(body["user_cache_secret"], sent_secret("scope"));
         assert_eq!(body["model"], "m");
     })
     .await
@@ -1178,7 +1178,13 @@ async fn a_key_rejection_is_healed_below_the_openai_client_with_one_more_send() 
         assert_eq!(started.elapsed(), Duration::ZERO);
         let sent = f.sent();
         assert_eq!(sent[0].body, sent[1].body);
-        assert!(sent[1].body.as_deref().unwrap().contains("scope"));
+        assert!(
+            sent[1]
+                .body
+                .as_deref()
+                .unwrap()
+                .contains(&sent_secret("scope"))
+        );
     })
     .await
 }
@@ -1413,7 +1419,7 @@ async fn a_relaxed_request_goes_the_way_of_a_typed_one_and_never_asks_for_a_stre
         let body: serde_json::Value =
             serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["stream"], false);
-        assert_eq!(body["user_cache_secret"], "scope");
+        assert_eq!(body["user_cache_secret"], sent_secret("scope"));
         // What the typed request has no member for is sent as it is.
         assert_eq!(body["structured_outputs"]["regex"], "a+");
         assert_eq!(body["web_search_options"], serde_json::json!({}));
@@ -1624,7 +1630,7 @@ async fn a_relaxed_stream_passes_on_every_event_and_ends_at_done() {
         let body: serde_json::Value =
             serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["stream"], true);
-        assert_eq!(body["user_cache_secret"], "scope");
+        assert_eq!(body["user_cache_secret"], sent_secret("scope"));
     })
     .await
 }
@@ -1847,7 +1853,7 @@ mod over_ehbp {
         assert_eq!(seen.len(), 1);
         assert_attested(&seen[0], "/v1/chat/completions");
         let body: serde_json::Value = serde_json::from_slice(&seen[0].body).unwrap();
-        assert_eq!(body["user_cache_secret"], "s3cret-scope");
+        assert_eq!(body["user_cache_secret"], sent_secret("s3cret-scope"));
         let wire = String::from_utf8_lossy(&seen[0].wire);
         assert!(!wire.contains("private prompt") && !wire.contains("s3cret-scope"));
     }
@@ -1870,7 +1876,7 @@ mod over_ehbp {
         assert_attested(&seen[0], "/v1/chat/completions");
         let body: serde_json::Value = serde_json::from_slice(&seen[0].body).unwrap();
         assert_eq!(body["stream"], true);
-        assert_eq!(body["user_cache_secret"], "s3cret-scope");
+        assert_eq!(body["user_cache_secret"], sent_secret("s3cret-scope"));
     }
 
     #[tokio::test]
@@ -1964,7 +1970,7 @@ mod over_ehbp {
         assert_eq!(seen.len(), 1);
         assert_attested(&seen[0], "/v1/responses");
         let body: serde_json::Value = serde_json::from_slice(&seen[0].body).unwrap();
-        assert_eq!(body["user_cache_secret"], "s3cret-scope");
+        assert_eq!(body["user_cache_secret"], sent_secret("s3cret-scope"));
     }
 
     #[tokio::test]
@@ -1989,7 +1995,7 @@ mod over_ehbp {
             assert_attested(seen, "/v1/chat/completions");
             let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
             assert_eq!(body["stream"], stream);
-            assert_eq!(body["user_cache_secret"], "s3cret-scope");
+            assert_eq!(body["user_cache_secret"], sent_secret("s3cret-scope"));
             assert!(!String::from_utf8_lossy(&seen.wire).contains("relaxed prompt"));
         }
     }
@@ -2228,7 +2234,7 @@ mod over_tls {
         // The chat bodies passed the client's layers.
         for chat in &seen[..2] {
             let body: serde_json::Value = serde_json::from_slice(&chat.body).unwrap();
-            assert_eq!(body["user_cache_secret"], "s3cret-scope");
+            assert_eq!(body["user_cache_secret"], sent_secret("s3cret-scope"));
         }
         assert!(String::from_utf8_lossy(&seen[3].body).contains("RIFF-private-audio"));
         // One pinned connection carried them all.
@@ -2260,7 +2266,7 @@ mod over_tls {
             assert_eq!(seen.headers["authorization"], "Bearer test-key");
             let body: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
             assert_eq!(body["stream"], stream);
-            assert_eq!(body["user_cache_secret"], "s3cret-scope");
+            assert_eq!(body["user_cache_secret"], sent_secret("s3cret-scope"));
         }
     }
 }

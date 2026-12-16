@@ -15,7 +15,9 @@ use tokio::sync::Notify;
 use super::*;
 use crate::error::ErrorKind;
 use crate::internal::BoxFuture;
-use crate::internal::testing::{Record, Script, Step, observer, record, tokio_clock};
+use crate::internal::testing::{
+    Record, Script, Step, cache_members, observer, record, tokio_clock,
+};
 use crate::internal::transport::{Failure, RoundTrip};
 use crate::options::TransportMode;
 use crate::request::{Execute, RequestBuilder, into_url};
@@ -888,7 +890,7 @@ async fn the_cache_secret_is_resolved_once_after_discovery_and_reaches_the_reque
             [
                 (
                     "a",
-                    r#"{"model":"m","user_cache_secret":"resolved-scope"}"#.to_owned()
+                    format!(r#"{{"model":"m",{}}}"#, cache_members("resolved-scope"))
                 ),
                 ("a", r#"{"model":"m"}"#.to_owned()),
             ]
@@ -1113,13 +1115,14 @@ mod options {
             assert!(first == second, "two router clients sent different secrets");
             let secret = cachesecret::resolve(None).unwrap().unwrap();
             let expected = format!(
-                r#"{{"model":"m","n":1,"user_cache_secret":"{}"}}"#,
-                secret.expose()
+                r#"{{"model":"m","n":1,{}}}"#,
+                cache_members(secret.expose())
             );
             assert!(
                 first == expected,
-                "the body is not the original with the process secret appended"
+                "the body is not the original with the members of the process secret"
             );
+            assert!(!first.contains(secret.expose()));
             assert_eq!(secret.expose().len(), 64);
         })
         .await
@@ -1129,17 +1132,24 @@ mod options {
     async fn the_option_and_then_the_body_win_over_the_secret_of_the_process() {
         unstuck(async {
             let from_option = sent_by_a_router_client(Some("from-option"), "{}").await;
-            assert_eq!(from_option, r#"{"user_cache_secret":"from-option"}"#);
+            assert_eq!(from_option, format!("{{{}}}", cache_members("from-option")));
 
             // A non-empty string in the body wins over the option and over
-            // the secret of the process, and the body is sent as it is.
+            // the secret of the process, and is not sent.
             let body = r#"{ "user_cache_secret" : "from-body", "model":"m" }"#;
+            let from_body = format!(r#"{{"model":"m",{}}}"#, cache_members("from-body"));
             for option in [Some("from-option"), None] {
-                assert_eq!(sent_by_a_router_client(option, body).await, body);
+                assert_eq!(sent_by_a_router_client(option, body).await, from_body);
             }
-            // A body that repeats the member is sent as it is.
+            // A member that repeats is written once, and an empty one is no
+            // secret.
             let repeated = r#"{"user_cache_secret":"","user_cache_secret":""}"#;
-            assert_eq!(sent_by_a_router_client(None, repeated).await, repeated);
+            let secret = cachesecret::resolve(None).unwrap().unwrap();
+            assert!(
+                sent_by_a_router_client(None, repeated).await
+                    == format!("{{{}}}", cache_members(secret.expose())),
+                "the body does not carry the members of the process secret once"
+            );
         })
         .await
     }
