@@ -63,9 +63,13 @@ fn sent(request: &Request) -> &str {
     std::str::from_utf8(bytes.expect("a body in memory")).unwrap()
 }
 
-/// The two cache members as they are written for `secret` and `salt`.
-fn members(secret: &str, salt: &str) -> String {
-    format!(r#""user_cache_secret":"{secret}","cache_salt":"{salt}""#)
+/// The two cache members as they are written with the values `sent`, of
+/// `user_cache_secret` and of `cache_salt`.
+fn members(sent: [&str; 2]) -> String {
+    format!(
+        r#""user_cache_secret":"{}","cache_salt":"{}""#,
+        sent[0], sent[1]
+    )
 }
 
 /// The members of a JSON object other than the cache members.
@@ -324,7 +328,7 @@ async fn the_shared_fixtures_give_their_members_and_their_hints() {
             continue;
         };
         assert_eq!(got, Some(format!("{hints}; n={}", body.len())), "{name}");
-        let written = members(SENT_SECRET, SENT_SALT);
+        let written = members([SENT_SECRET, SENT_SALT]);
         assert!(sent.ends_with(&format!("{written}}}")), "{name}: {sent}");
         assert_eq!(others(&sent), others(&body), "{name}");
         assert!(!sent.contains(SPEC_SECRET), "{name}");
@@ -339,7 +343,7 @@ async fn the_specifications_vector_is_sent_with_its_members_and_its_hints() {
             let shaped = shape(request, secret(SPEC_SECRET).as_ref()).await.unwrap();
             assert_eq!(header(&shaped, &MODEL_HEADER), Some("test-model"));
             assert_eq!(header(&shaped, &CACHE_HINTS_HEADER), Some(SPEC_HINTS));
-            let written = members(SENT_SECRET, SENT_SALT);
+            let written = members([SENT_SECRET, SENT_SALT]);
             assert_eq!(
                 sent(&shaped),
                 format!("{},{written}}}", &SPEC_BODY[..SPEC_BODY.len() - 1])
@@ -364,10 +368,10 @@ async fn a_secret_in_the_body_is_the_root_secret_of_the_members_and_of_the_hints
              c=7be92938aa5fc77e498ab3c437baeb4d; n=105"
         )
     );
-    let written = members(
+    let written = members([
         "Jibuw_wNvK28zqAh_9574GMrWImuWxyQlLYeDjiM8io",
         "_hQA1NEVjP6qj5RKjRbMnGLFgtOrjrPfz7_F41FzHZA",
-    );
+    ]);
     assert_eq!(
         sent,
         format!(
@@ -404,7 +408,7 @@ async fn every_other_byte_of_a_rewritten_body_is_the_callers() {
         sent(&shaped),
         format!(
             r#"{{"seed":12345678901234567890123,"n":1.50e0,"model":"m","nested":{{"cache_salt": [ 1 ]}},{}}}"#,
-            members(SENT_SECRET, SENT_SALT)
+            members([SENT_SECRET, SENT_SALT])
         )
     );
     assert_eq!(header(&shaped, &MODEL_HEADER), Some("m"));
@@ -564,7 +568,7 @@ async fn a_streamed_json_body_is_read_and_can_be_sent_again() {
     let shaped = shape(request, secret(SPEC_SECRET).as_ref()).await.unwrap();
     assert_eq!(header(&shaped, &MODEL_HEADER), Some("test-model"));
     assert!(header(&shaped, &CACHE_HINTS_HEADER).is_some());
-    assert!(sent(&shaped).contains(&members(SENT_SECRET, SENT_SALT)));
+    assert!(sent(&shaped).contains(&members([SENT_SECRET, SENT_SALT])));
     assert!(shaped.try_clone().is_some());
 
     let unchanged = post(
