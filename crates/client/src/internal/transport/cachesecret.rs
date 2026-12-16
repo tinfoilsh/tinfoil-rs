@@ -360,6 +360,61 @@ mod tests {
         }
     }
 
+    /// A carrier that keeps the request that reaches it.
+    #[derive(Default)]
+    struct Capture(std::sync::Mutex<Option<Request>>);
+
+    impl RoundTrip for Capture {
+        fn round_trip(&self, request: Request) -> BoxFuture<Result<Response, Failure>> {
+            *self.0.lock().unwrap() = Some(request);
+            let response = Response::from(http::Response::new(reqwest::Body::from("")));
+            Box::pin(std::future::ready(Ok(response)))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_shared_fixtures_of_a_router_client() {
+        let cases = [
+            (
+                "/v1/chat/completions",
+                r#"{"model":"test-model","prompt_cache_key":"spec","tools":[{"strict":true,"name":"f","n":1.5}],"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"}]}"#,
+                r#"{"model":"test-model","prompt_cache_key":"spec","tools":[{"strict":true,"name":"f","n":1.5}],"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"}],"#,
+                Some((SENT_SECRET, SENT_SALT)),
+            ),
+            (
+                "/v1/chat/completions",
+                r#"{"model":"test-model","user_cache_secret":"caller-secret","messages":[{"role":"user","content":"hello"}]}"#,
+                r#"{"model":"test-model","messages":[{"role":"user","content":"hello"}],"#,
+                Some((CALLER_SENT_SECRET, CALLER_SENT_SALT)),
+            ),
+            (
+                "/v1/embeddings",
+                r#"{"model":"test-model","input":"hello"}"#,
+                r#"{"model":"test-model","input":"hello"}"#,
+                None,
+            ),
+        ];
+        for (path, body, others, members) in cases {
+            let capture = Arc::new(Capture::default());
+            let carrier: Arc<dyn RoundTrip> = capture.clone();
+            let layer = with_cache_secret(carrier, Some(Secret::new(SECRET)));
+            let url = format!("https://router.example{path}");
+            let mut request = Request::new(Method::POST, url.parse().unwrap());
+            *request.body_mut() = Some(body.into());
+            layer.round_trip(request).await.unwrap();
+            let sent = capture.0.lock().unwrap().take().unwrap();
+            assert!(sent.headers().is_empty(), "a router client sets no header");
+            let expected = match members {
+                Some((secret, salt)) => {
+                    format!(r#"{others}"user_cache_secret":"{secret}","cache_salt":"{salt}"}}"#)
+                }
+                None => others.to_owned(),
+            };
+            let sent = sent.body().and_then(reqwest::Body::as_bytes).unwrap();
+            assert_eq!(std::str::from_utf8(sent).unwrap(), expected, "{path}");
+        }
+    }
+
     #[test]
     fn only_a_post_with_a_body_to_a_cached_endpoint_carries_the_member() {
         let request = |method: Method, url: &str, body: Option<&'static str>| {
