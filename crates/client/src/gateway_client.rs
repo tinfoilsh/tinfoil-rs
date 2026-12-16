@@ -40,28 +40,31 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// an API key among them, and never a body. Since it cannot read the
 /// model or the prompt, the client names the model in the
 /// `X-Tinfoil-Model` header, taken from the JSON body or from the `model`
-/// field of a multipart upload, and sends a cache prefix that the gateway
-/// keeps conversations on one replica by, in `X-Tinfoil-Cache-Prefix`: an
-/// HMAC, under a key derived from the cache secret and the caller's
-/// identity, of what the prompt starts with. The identity is the API key,
-/// or the subject of an API key that is an access token (a JWT of the
-/// type `at+jwt`): the client reads it without verifying the token, so
-/// that a caller keeps its cache when its token is renewed. The gateway
-/// cannot compute a prefix or link one to a prompt without the secret.
+/// field of a multipart upload, and sends cache hints that the gateway
+/// keeps conversations on one replica by, in `X-Tinfoil-Cache-Hints`:
+/// keyed hashes of the tools, of the system prompt and of the first user
+/// message, under a key derived from the cache secret alone, and the size
+/// of the body. The gateway cannot compute a hint or link one to a prompt
+/// without the secret. Every request also names the SDK and its version
+/// to the gateway, in `Tinfoil-SDK` and `Tinfoil-SDK-Version`.
 ///
 /// [`build`](GatewayHttpClientBuilder::build) does no network I/O. On a
 /// model's first request the client asks the gateway to select a replica,
 /// verifies the attestation document that comes with the answer against
 /// the model's `tinfoil-inference` project, under the client's policy, and
-/// only then seals the request to it. It keeps the replicas that the
-/// gateway names for each model and `Authorization` header, verifies a
-/// replica again when its verification expires or its key changes, and
-/// follows the gateway when it answers that it routed a request to another
-/// replica: the client verifies that replica too and seals the same body
-/// to it, at most three times for one request. A body that is a stream
-/// cannot be sent again, so such an answer is returned as the response.
-/// With a [`catalog`](GatewayHttpClientBuilder::catalog), the client
-/// selects among the replicas that the catalog lists instead.
+/// only then seals the request to it. It remembers the replica of each
+/// model and each value of the cache hints, their size apart and whatever
+/// the credential, for 1024 of them at most, so that the later turns of a
+/// conversation go to the same replica without asking the gateway. It
+/// verifies a replica again when its verification expires or its key
+/// changes, and follows the gateway when it answers that it routed a
+/// request to another replica: the client verifies that replica too,
+/// seals the same body to it and remembers it in place of the first, at
+/// most three times for one request. A body that is a stream cannot be
+/// sent again, so such an answer is returned as the response. With a
+/// [`catalog`](GatewayHttpClientBuilder::catalog), the client takes a
+/// replica that it does not remember from the hosts that the catalog
+/// lists instead, in their order.
 ///
 /// When the gateway refuses to select a replica, with a `4xx` or a `5xx`
 /// such as `404` for a model that it does not serve or `503` for one
@@ -73,7 +76,7 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// not replace that failure: the request fails with it.
 ///
 /// The client keeps the verification and the connections of at most 256
-/// replicas, whichever models and credentials they serve, and among them
+/// replicas, whichever models they serve, and among them
 /// the replicas that failed verification. For one more it gives up the
 /// replica that it used least recently, and verifies that one again if a
 /// later request is routed to it.
@@ -92,13 +95,14 @@ const DEFAULT_GATEWAY_URL: &str = "https://inference-gateway.tinfoil.sh/";
 /// with a configuration error.
 ///
 /// On the paths ending in `/chat/completions`, `/completions` and
-/// `/responses`, the client removes `user_cache_secret` from a JSON body
-/// and sets `cache_salt` to a value derived from the secret and the
-/// identity that the cache prefix is keyed on, because no router sits
-/// between the client and the model to derive it: the secret never leaves
-/// the client. A JSON body that repeats its `model`, `user_cache_secret`
-/// or `cache_salt` member is refused with a configuration error, since a
-/// server could read another of the repeats than the client did.
+/// `/responses`, the client sets the `user_cache_secret` and the
+/// `cache_salt` of a JSON body to values that it derives from the cache
+/// secret, in place of any that the body carries, as a router client
+/// does: the secret itself never leaves the client, and no credential
+/// enters a derivation. A JSON body that repeats its `model`,
+/// `user_cache_secret` or `cache_salt` member is refused with a
+/// configuration error, since a server could read another of the repeats
+/// than the client did.
 ///
 /// The client is a cheap-to-clone handle, `Send` and `Sync`, with nothing
 /// to close.
@@ -128,8 +132,8 @@ impl GatewayHttpClient {
     /// Returns the report of a verification that is valid now of a
     /// replica that serves `model`, verifying only if needed. Without a
     /// replica for the model, the gateway selects one, as for a request
-    /// without a credential; with a catalog, the model's replicas are
-    /// tried in an order that is fixed for the model.
+    /// without a credential or cache hints; with a catalog, the hosts of
+    /// the model's entry are tried in the entry's order.
     ///
     /// The errors are a configuration error for a model that the gateway
     /// does not serve (it answers `404`) or that names no
@@ -373,11 +377,12 @@ impl GatewayHttpClientBuilder {
     /// The default prompt-cache scope for the client's requests. A
     /// non-empty `user_cache_secret` string in a request's JSON body wins
     /// over it, so that a server can scope the cache to each end user. The
-    /// secret is never sent: the client derives the `cache_salt` of a
-    /// request from it, and the key of the request's cache prefix.
+    /// secret is never sent: the client derives from it the
+    /// `user_cache_secret` and the `cache_salt` that a request's body
+    /// carries, and the key of the request's cache hints.
     ///
     /// Use an opaque random value, not a user ID or an API key: the
-    /// gateway sees a cache prefix that is keyed on it, and could test
+    /// gateway sees cache hints that are keyed on it, and could test
     /// guesses of a guessable secret, and then of the prompt.
     ///
     /// Unset, the client uses the random secret that is generated in
@@ -404,9 +409,9 @@ impl GatewayHttpClientBuilder {
     ///
     /// `source` is called once for each request and each verification, so
     /// that the application can replace its snapshot; it must not block.
-    /// The replicas of a model are the hosts of its entry for every
-    /// credential, and their attestation documents are fetched through the
-    /// gateway. Nothing of the catalog is trusted: a model is served only
+    /// The replicas of a model are the hosts of its entry, tried in the
+    /// entry's order, and their attestation documents are fetched through
+    /// the gateway. Nothing of the catalog is trusted: a model is served only
     /// from an entry that names a `tinfoil-inference` project, and its
     /// replicas are verified like any other. [`fetch_catalog`] reads a
     /// gateway's catalog.

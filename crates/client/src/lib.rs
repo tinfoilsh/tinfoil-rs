@@ -113,12 +113,9 @@
 //!   the request is not sent again.
 //! - **A request without a cache secret uses the prompt-cache namespace
 //!   that all such requests share.** An enclave client never adds a
-//!   secret. A router client adds none to a request that is not a `POST`
+//!   secret. A router client sets none in a request that is not a `POST`
 //!   with a body to a path ending in `/chat/completions`, `/completions`
-//!   or `/responses`; to a body that is not a single JSON object; or to a
-//!   body in which `user_cache_secret` appears more than once or with a
-//!   value that is not a string. A non-empty `user_cache_secret` string in
-//!   the body is kept.
+//!   or `/responses`, or in a body that is not a single JSON object.
 //! - **The router source is not trusted to make a router pass.**
 //!   [`RouterHttpClient`] takes each candidate router, together with its
 //!   attestation document, from Tinfoil's router endpoint over ordinary
