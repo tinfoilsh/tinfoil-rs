@@ -139,62 +139,63 @@ fn first_content<'j, 'a>(messages: &'j [Json<'a>], roles: &[&str]) -> Option<&'j
     })?
 }
 
-/// Appends `content` behind its length as a 4-byte big-endian integer.
-fn append_length_prefixed(out: &mut Vec<u8>, content: &[u8]) {
-    let length = u32::try_from(content.len()).unwrap_or(u32::MAX);
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(content);
+/// The frames of one field as its token hashes them, within a budget.
+struct Frames {
+    hash: hmac::Context,
+    /// The bytes of the frames that were written.
+    written: usize,
+    budget: usize,
 }
 
-/// Appends `content` as a frame that ends within `budget`: nothing unless
-/// more than the length's bytes remain, and otherwise the content cut to
-/// what remains after its length, which is the length of what is kept.
-fn append_frame(out: &mut Vec<u8>, content: &[u8], budget: usize) {
-    let room = budget
-        .saturating_sub(out.len())
-        .saturating_sub(LENGTH_BYTES);
-    if room == 0 {
-        return;
+impl Frames {
+    /// Writes `content` as a frame, behind its length as a 4-byte
+    /// big-endian integer: nothing unless more than the length's bytes
+    /// remain of the budget, and otherwise the content cut to what remains
+    /// after its length, which is the length of what is kept.
+    fn frame(&mut self, content: &[u8]) {
+        let room = self
+            .budget
+            .saturating_sub(self.written)
+            .saturating_sub(LENGTH_BYTES);
+        if room == 0 {
+            return;
+        }
+        let kept = content.get(..room).unwrap_or(content);
+        let length = u32::try_from(kept.len()).unwrap_or(u32::MAX);
+        self.hash.update(&length.to_be_bytes());
+        self.hash.update(kept);
+        self.written = self
+            .written
+            .saturating_add(LENGTH_BYTES)
+            .saturating_add(kept.len());
     }
-    let kept = content.get(..room).unwrap_or(content);
-    append_length_prefixed(out, kept);
-}
 
-/// Appends the frames of `value` within `budget`: a string, a boolean and
-/// a number as one frame each, an array as its elements in order, and an
-/// object as each member's name and value in the order of the names.
-fn append_flattened(out: &mut Vec<u8>, value: &Json<'_>, budget: usize) {
-    if out.len() >= budget {
-        return;
-    }
-    match value {
-        Json::Null => {}
-        Json::Bool(true) => append_frame(out, b"true", budget),
-        Json::Bool(false) => append_frame(out, b"false", budget),
-        Json::Number(token) => append_frame(out, token.as_bytes(), budget),
-        Json::String(text) => append_frame(out, text.as_bytes(), budget),
-        Json::Array(items) => {
-            for item in items {
-                append_flattened(out, item, budget);
+    /// Writes the frames of `value`: a string, a boolean and a number as
+    /// one frame each, an array as its elements in order, and an object as
+    /// each member's name and value in the order of the names.
+    fn flatten(&mut self, value: &Json<'_>) {
+        if self.written >= self.budget {
+            return;
+        }
+        match value {
+            Json::Null => {}
+            Json::Bool(true) => self.frame(b"true"),
+            Json::Bool(false) => self.frame(b"false"),
+            Json::Number(token) => self.frame(token.as_bytes()),
+            Json::String(text) => self.frame(text.as_bytes()),
+            Json::Array(items) => {
+                for item in items {
+                    self.flatten(item);
+                }
+            }
+            Json::Object(members) => {
+                for (name, member) in members {
+                    self.frame(name.as_bytes());
+                    self.flatten(member);
+                }
             }
         }
-        Json::Object(members) => {
-            for (name, member) in members {
-                append_frame(out, name.as_bytes(), budget);
-                append_flattened(out, member, budget);
-            }
-        }
     }
-}
-
-/// The frames of `value` within `budget`, and nothing for a value that is
-/// missing.
-fn flattened(value: Option<&Json<'_>>, budget: usize) -> Vec<u8> {
-    let mut flat = Vec::new();
-    if let Some(value) = value {
-        append_flattened(&mut flat, value, budget);
-    }
-    flat
 }
 
 /// The cache hints of a request to `endpoint` whose body has `size` bytes,
@@ -208,6 +209,7 @@ fn flattened(value: Option<&Json<'_>>, budget: usize) -> Vec<u8> {
 /// (`c`), then the size (`n`). A token is the first [`TOKEN_BYTES`] of the
 /// HMAC of its letter, a zero byte and its input, under a key that is
 /// derived from the root secret, and is left out when its input is empty.
+/// A field is hashed as it is flattened, so that none is copied.
 pub(crate) fn cache_hints<'a>(
     endpoint: Endpoint,
     member: impl Fn(&str) -> Option<&'a RawValue>,
@@ -248,27 +250,41 @@ pub(crate) fn cache_hints<'a>(
             }
         }
     };
-    let fields = [
-        (CACHE_KEY, key.into_bytes()),
-        (TOOLS, flattened(tools.as_ref(), FIELD_BUDGET_BYTES)),
-        (SYSTEM, flattened(system, FIELD_BUDGET_BYTES)),
-        (USER, flattened(user, FIELD_BUDGET_BYTES)),
-        (WHOLE_USER, flattened(user, usize::MAX)),
-    ];
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &derive(root, HINTS_INFO)?);
-    let token = |name: &str, input: &[u8]| {
-        let mut hash = hmac::Context::with_key(&key);
+    let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &derive(root, HINTS_INFO)?);
+    let start = |name: &str| {
+        let mut hash = hmac::Context::with_key(&hmac_key);
         hash.update(name.as_bytes());
         hash.update(&[0]);
-        hash.update(input);
+        hash
+    };
+    let token = |name: &str, hash: hmac::Context| {
         let hash = hash.sign();
         let token = hash.as_ref().get(..TOKEN_BYTES).unwrap_or_default();
         format!("; {name}={}", lower_hex(token))
     };
-    let mut hints = format!("{VERSION}{}", token(PARTITION, &[]));
-    for (name, input) in &fields {
-        if !input.is_empty() {
-            hints.push_str(&token(name, input));
+    let mut hints = format!("{VERSION}{}", token(PARTITION, start(PARTITION)));
+    if !key.is_empty() {
+        let mut hash = start(CACHE_KEY);
+        hash.update(key.as_bytes());
+        hints.push_str(&token(CACHE_KEY, hash));
+    }
+    let fields = [
+        (TOOLS, tools.as_ref(), FIELD_BUDGET_BYTES),
+        (SYSTEM, system, FIELD_BUDGET_BYTES),
+        (USER, user, FIELD_BUDGET_BYTES),
+        (WHOLE_USER, user, usize::MAX),
+    ];
+    for (name, value, budget) in fields {
+        let mut frames = Frames {
+            hash: start(name),
+            written: 0,
+            budget,
+        };
+        if let Some(value) = value {
+            frames.flatten(value);
+        }
+        if frames.written > 0 {
+            hints.push_str(&token(name, frames.hash));
         }
     }
     Ok(format!("{hints}{SIZE_MEMBER}{size}"))
